@@ -61,10 +61,13 @@ open class ComposePublishingTask : DefaultTask() {
         val project = rootProject.findProject(component.path) ?:
             throw IllegalArgumentException("Cannot find project ${component.path}")
 
+        val matchingPlatforms = component.supportedPlatforms.filter { it in targetPlatforms }
+        if (matchingPlatforms.isEmpty()) return
+
         dependsOnComposeTask("${component.path}:publish${ComposePlatforms.KotlinMultiplatform.name}PublicationTo$repository")
 
-        for (platform in component.supportedPlatforms) {
-            if (platform !in targetPlatforms) continue
+        for (platform in matchingPlatforms) {
+            if (platform == ComposePlatforms.KotlinMultiplatform) continue
 
             // Fall back to a platform's alternative names if the primary task doesn't exist.
             // Some canonical stubs declare `jvm()` instead of `desktop()` (e.g. annotation,

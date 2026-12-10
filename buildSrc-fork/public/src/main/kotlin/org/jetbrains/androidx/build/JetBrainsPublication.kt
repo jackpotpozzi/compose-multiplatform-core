@@ -37,7 +37,10 @@ object JetBrainsPublication {
             ComposeComponent(":compose:foundation:foundation"),
             ComposeComponent(":compose:foundation:foundation-layout"),
             ComposeComponent(":compose:material:material"),
-            ComposeComponent(":compose:material:material-navigation"),
+            ComposeComponent(
+                ":compose:material:material-navigation",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
             ComposeComponent(":compose:material:material-ripple"),
             ComposeComponent(":compose:runtime:runtime", supportedPlatforms = ComposePlatforms.ALL),
             ComposeComponent(":compose:runtime:runtime-saveable", supportedPlatforms = ComposePlatforms.ALL),
@@ -84,23 +87,47 @@ object JetBrainsPublication {
         ),
         "COMPOSE_MATERIAL3" to listOf(
             ComposeComponent(":compose:material3:material3"),
-            ComposeComponent(":compose:material3:material3-window-size-class"),
-            ComposeComponent(":compose:material3:material3-adaptive-navigation-suite"),
+            ComposeComponent(
+                ":compose:material3:material3-window-size-class",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
+            ComposeComponent(
+                ":compose:material3:material3-adaptive-navigation-suite",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
             ComposeComponent(":compose:material3:material3-ripple"),
         ),
         "COMPOSE_MATERIAL3_ADAPTIVE" to listOf(
-            ComposeComponent(":compose:material3:adaptive:adaptive"),
-            ComposeComponent(":compose:material3:adaptive:adaptive-layout"),
-            ComposeComponent(":compose:material3:adaptive:adaptive-navigation"),
-            ComposeComponent(":compose:material3:adaptive:adaptive-navigation3"),
+            ComposeComponent(
+                ":compose:material3:adaptive:adaptive",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
+            ComposeComponent(
+                ":compose:material3:adaptive:adaptive-layout",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
+            ComposeComponent(
+                ":compose:material3:adaptive:adaptive-navigation",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
+            ComposeComponent(
+                ":compose:material3:adaptive:adaptive-navigation3",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
         ),
         "NAVIGATION" to listOf(
-            ComposeComponent(":navigation:navigation-compose"),
+            ComposeComponent(
+                ":navigation:navigation-compose",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
             ComposeComponent(":navigation:navigation-common", supportedPlatforms = ComposePlatforms.ALL - ComposePlatforms.WINDOWS_NATIVE),
             ComposeComponent(":navigation:navigation-runtime", supportedPlatforms = ComposePlatforms.ALL - ComposePlatforms.WINDOWS_NATIVE),
         ),
         "NAVIGATION_3" to listOf(
-            ComposeComponent(":navigation3:navigation3-ui"),
+            ComposeComponent(
+                ":navigation3:navigation3-ui",
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+            ),
         ),
     )
 

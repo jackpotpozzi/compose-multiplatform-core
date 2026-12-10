@@ -45,6 +45,8 @@ androidXMultiplatform {
         }
     }
     desktop()
+    linux()
+    mingwX64()
     mac()
     ios()
     js()
@@ -154,6 +156,30 @@ androidXMultiplatform {
         }
         macosTest {
             dependsOn(darwinTest)
+        }
+
+        nativeDesktopMain {
+            dependsOn(nativeMain)
+        }
+
+        nativeDesktopTest {
+            dependsOn(nativeTest)
+        }
+
+        linuxMain {
+            dependsOn(nativeDesktopMain)
+        }
+
+        linuxTest {
+            dependsOn(nativeDesktopTest)
+        }
+
+        mingwMain {
+            dependsOn(nativeDesktopMain)
+        }
+
+        mingwTest {
+            dependsOn(nativeDesktopTest)
         }
 
         // TODO: Align it with AOSP or make explicit

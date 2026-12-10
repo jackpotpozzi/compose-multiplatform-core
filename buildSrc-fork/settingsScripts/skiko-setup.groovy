@@ -27,10 +27,10 @@ class SkikoSetup {
         settings.dependencyResolutionManagement {
             versionCatalogs {
                 libs {
-                    def skikoOverride = System.getenv("SKIKO_VERSION")
-                    if (skikoOverride != null) {
+                    def skikoOverride = settings.providers.gradleProperty("skiko.version").orNull ?: System.getenv("SKIKO_VERSION")
+                    if (skikoOverride != null && !skikoOverride.trim().isEmpty()) {
                         org.gradle.api.logging.Logging.getLogger(SkikoSetup.class).warn("Using custom version ${skikoOverride} of SKIKO due to " +
-                                "SKIKO_VERSION being set.")
+                                "skiko.version / SKIKO_VERSION being set.")
                         version('skiko', skikoOverride)
                     }
                     String os = System.getProperty("os.name").toLowerCase(Locale.US)

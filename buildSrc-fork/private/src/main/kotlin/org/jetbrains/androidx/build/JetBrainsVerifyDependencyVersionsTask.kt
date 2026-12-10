@@ -92,7 +92,7 @@ abstract class JetBrainsVerifyDependencyVersionsTask : DefaultTask() {
             version.isRC() -> 3
             version.isBeta() -> 2
             version.isAlpha() -> 1
-            version.isSnapshot() -> 0
+            version.isSnapshot() || version.isDev() || version.isPrereleasePrefix("native") -> 0
             else -> -1
         }
     }

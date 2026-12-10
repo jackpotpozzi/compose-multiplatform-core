@@ -41,6 +41,8 @@ androidXMultiplatform {
         }
     }
     desktop()
+    linux()
+    mingwX64()
     mac()
     ios()
     js()
@@ -101,6 +103,30 @@ androidXMultiplatform {
 
         nativeTest {
             dependsOn(nonJvmTest)
+        }
+
+        nativeDesktopMain {
+            dependsOn(nativeMain)
+        }
+
+        nativeDesktopTest {
+            dependsOn(nativeTest)
+        }
+
+        linuxMain {
+            dependsOn(nativeDesktopMain)
+        }
+
+        linuxTest {
+            dependsOn(nativeDesktopTest)
+        }
+
+        mingwMain {
+            dependsOn(nativeDesktopMain)
+        }
+
+        mingwTest {
+            dependsOn(nativeDesktopTest)
         }
     }
 }

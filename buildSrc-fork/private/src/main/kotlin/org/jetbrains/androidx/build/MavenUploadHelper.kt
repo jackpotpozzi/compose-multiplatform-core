@@ -132,6 +132,14 @@ private fun Project.configureComponentPublishing(
             it.maven { repo ->
                 repo.setUrl(getRepositoryDirectory())
             }
+            val composeNativeRepoDir = System.getenv("COMPOSE_NATIVE_LOCAL_REPO")
+                ?.takeIf { path -> path.isNotBlank() }
+                ?.let { path -> File(path) }
+                ?: File(rootProject.projectDir.parentFile, ".m2")
+            it.maven { repo ->
+                repo.name = "ComposeNative"
+                repo.setUrl(composeNativeRepoDir.toURI())
+            }
         }
         publications {
             if (appliesJavaGradlePluginPlugin()) {

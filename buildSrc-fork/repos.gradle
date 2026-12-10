@@ -30,6 +30,22 @@ ext.repos.prebuiltsRoot = new File(supportRootFolder, "prebuilts").absolutePath
  * Adds maven repositories to the given repository handler.
  */
 def addMavenRepositories(RepositoryHandler handler) {
+    def composeNativeLocalRepo = System.getenv("COMPOSE_NATIVE_LOCAL_REPO")
+    if (composeNativeLocalRepo != null && !composeNativeLocalRepo.trim().isEmpty()) {
+        def localRepoDir = new File(composeNativeLocalRepo)
+        if (localRepoDir.exists()) {
+            handler.maven {
+                url = localRepoDir.toURI()
+            }
+        }
+    } else {
+        def fallbackLocalRepoDir = new File(supportRootFolder.parentFile, ".m2")
+        if (fallbackLocalRepoDir.exists()) {
+            handler.maven {
+                url = fallbackLocalRepoDir.toURI()
+            }
+        }
+    }
     def metalavaRepoOverride = System.getenv("METALAVA_REPO")
     if (metalavaRepoOverride != null) {
         for(extraRepo in metalavaRepoOverride.split(File.pathSeparator)) {

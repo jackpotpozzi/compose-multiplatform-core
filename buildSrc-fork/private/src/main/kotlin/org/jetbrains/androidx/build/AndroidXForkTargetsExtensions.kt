@@ -19,6 +19,7 @@ package org.jetbrains.androidx.build
 import androidx.build.AndroidXMultiplatformExtension
 import androidx.build.PlatformIdentifier
 import androidx.build.configurePinnedKotlinLibraries
+import androidx.build.enableMac
 import androidx.build.getVersionByName
 import androidx.build.multiplatformExtension
 import org.gradle.api.Action
@@ -149,6 +150,7 @@ fun <T: KotlinTarget> AndroidXMultiplatformExtension.configureForkWebTarget(
  * Configures native compilation tasks with flags to link required frameworks
  */
 fun configureDarwinFlags(project: Project) {
+    if (!project.enableMac()) return
     val darwinFlags = listOf(
         "-linker-option", "-framework", "-linker-option", "Metal",
         "-linker-option", "-framework", "-linker-option", "CoreText",
@@ -181,6 +183,7 @@ fun configureDarwinFlags(project: Project) {
  * Configure instrumented tests to run on an actual iOS simulator.
  */
 fun addIosInstrumentedTestSourceset(project: Project) {
+    if (!project.enableMac()) return
     project.multiplatformExtension!!.run {
         val iosInstrumentedTest = sourceSets.create("iosInstrumentedTest")
         iosInstrumentedTest.kotlin.srcDir("src/uikitInstrumentedTest/kotlin")

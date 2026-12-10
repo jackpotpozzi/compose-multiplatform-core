@@ -58,6 +58,8 @@ androidXMultiplatform {
         }
     }
     desktop()
+    linux()
+    mingwX64()
     mac()
     ios()
     js()
@@ -99,6 +101,7 @@ androidXMultiplatform {
         }
 
         def lifecycleVersion = project.redirectVersions.get('androidx.lifecycle')
+        def navigationEventVersion = project.redirectVersions.get('androidx.navigationevent')
         // TODO: Align naming: nonAndroidMain
         skikoMain {
             dependsOn(commonMain)
@@ -106,7 +109,7 @@ androidXMultiplatform {
                 api(project(":compose:ui:ui-skiko"))
                 implementation(libs.atomicFu)
 
-                implementation("org.jetbrains.androidx.navigationevent:navigationevent-compose:1.1.0")
+                implementation("androidx.navigationevent:navigationevent-compose:$navigationEventVersion")
                 implementation("androidx.lifecycle:lifecycle-viewmodel-compose:$lifecycleVersion")
                 implementation("androidx.lifecycle:lifecycle-viewmodel-savedstate:$lifecycleVersion")
             }
@@ -168,6 +171,30 @@ androidXMultiplatform {
 
         nativeTest {
             dependsOn(nonJvmTest)
+        }
+
+        nativeDesktopMain {
+            dependsOn(nativeMain)
+        }
+
+        nativeDesktopTest {
+            dependsOn(nativeTest)
+        }
+
+        linuxMain {
+            dependsOn(nativeDesktopMain)
+        }
+
+        linuxTest {
+            dependsOn(nativeDesktopTest)
+        }
+
+        mingwMain {
+            dependsOn(nativeDesktopMain)
+        }
+
+        mingwTest {
+            dependsOn(nativeDesktopTest)
         }
 
         iosMain {
