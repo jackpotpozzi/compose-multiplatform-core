@@ -263,9 +263,6 @@ internal class GlxLib private constructor(
     val glXMakeCurrent: CPointer<CFunction<(COpaquePointer?, ULong, COpaquePointer?) -> Int>>,
     val glXDestroyContext: CPointer<CFunction<(COpaquePointer?, COpaquePointer?) -> Unit>>,
     val glXSwapBuffers: CPointer<CFunction<(COpaquePointer?, ULong) -> Unit>>,
-    val glViewport: CPointer<CFunction<(Int, Int, Int, Int) -> Unit>>?,
-    val glClearColor: CPointer<CFunction<(Float, Float, Float, Float) -> Unit>>?,
-    val glClear: CPointer<CFunction<(UInt) -> Unit>>?,
 ) {
     companion object {
         fun loadOrNull(): GlxLib? {
@@ -280,9 +277,6 @@ internal class GlxLib private constructor(
                 glXMakeCurrent = dlsym(lib, "glXMakeCurrent")?.reinterpret() ?: return null,
                 glXDestroyContext = dlsym(lib, "glXDestroyContext")?.reinterpret() ?: return null,
                 glXSwapBuffers = dlsym(lib, "glXSwapBuffers")?.reinterpret() ?: return null,
-                glViewport = dlsym(lib, "glViewport")?.reinterpret(),
-                glClearColor = dlsym(lib, "glClearColor")?.reinterpret(),
-                glClear = dlsym(lib, "glClear")?.reinterpret(),
             )
         }
     }
@@ -358,6 +352,7 @@ internal class LinuxX11Connection private constructor(
         xPx: Int?,
         yPx: Int?,
         undecorated: Boolean,
+        transparent: Boolean,
         resizable: Boolean,
         alwaysOnTop: Boolean,
         focusable: Boolean,
@@ -373,6 +368,7 @@ internal class LinuxX11Connection private constructor(
             initialXPx = xPx,
             initialYPx = yPx,
             undecorated = undecorated,
+            transparent = transparent,
             resizable = resizable,
             alwaysOnTop = alwaysOnTop,
             focusable = focusable,
@@ -588,6 +584,7 @@ internal class LinuxX11Window(
     initialXPx: Int?,
     initialYPx: Int?,
     undecorated: Boolean,
+    private val transparent: Boolean,
     resizable: Boolean,
     alwaysOnTop: Boolean,
     focusable: Boolean,
@@ -597,6 +594,7 @@ internal class LinuxX11Window(
 
     internal var isDisposed = false
     internal var needsFrame = false
+    private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
 
     val xWindow: ULong
     private val colormap: ULong
@@ -993,7 +991,6 @@ internal class LinuxX11Window(
         onSnapshot: ((Surface) -> Unit)?,
     ) {
         if (g.glXMakeCurrent(conn.display, xWindow, gCtx) == 0) return
-        g.glViewport?.invoke(0, 0, width, height)
         if (gpuSurface == null || surfaceWidth != width || surfaceHeight != height) {
             gpuSurface?.close()
             renderTarget?.close()
@@ -1019,9 +1016,16 @@ internal class LinuxX11Window(
             surfaceHeight = height
         }
         val surf = gpuSurface ?: return
-        g.glClearColor?.invoke(0f, 0f, 0f, 1f)
-        g.glClear?.invoke(0x00004000u)
-        draw(surf.canvas, width, height)
+        // Clear through Skia's Canvas instead of raw glClearColor/glClear/glViewport so Ganesh's
+        // GL state cache stays synchronized for offscreen saveLayer / BlurEffect FBO clears.
+        val canvas = surf.canvas
+        val saveCount = canvas.save()
+        try {
+            canvas.clear(clearColorArgb)
+            draw(canvas, width, height)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
         ctx.flushAndSubmit(surf, syncCpu = onSnapshot != null)
         onSnapshot?.invoke(surf)
         g.glXSwapBuffers(conn.display, xWindow)
@@ -1044,8 +1048,14 @@ internal class LinuxX11Window(
         }
         val surf = softwareSurface ?: return
         val bmp = softwareBitmap ?: return
-        surf.canvas.clear(0xFF000000.toInt())
-        draw(surf.canvas, width, height)
+        val canvas = surf.canvas
+        val saveCount = canvas.save()
+        try {
+            canvas.clear(clearColorArgb)
+            draw(canvas, width, height)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
         surf.flush()
         onSnapshot?.invoke(surf)
 

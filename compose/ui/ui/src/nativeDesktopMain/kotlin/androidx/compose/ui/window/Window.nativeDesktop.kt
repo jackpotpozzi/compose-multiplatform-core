@@ -21,9 +21,11 @@ import androidx.compose.runtime.ComposableOpenTarget
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.currentCompositionLocalContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCompositionContext
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.graphics.painter.Painter
@@ -59,7 +61,8 @@ fun Window(
     val currentOnKeyEvent by rememberUpdatedState(onKeyEvent)
     val currentContent by rememberUpdatedState(content)
     val exceptionHandlerFactory = LocalWindowExceptionHandlerFactory.current
-    val parentComposition = rememberCompositionContext()
+    val compositionLocalContext by rememberUpdatedState(currentCompositionLocalContext)
+    val coroutineContext = rememberCoroutineScope().coroutineContext
 
     val window = remember {
         val defaultDensity = NativeDesktopPlatform.defaultDensity.coerceAtLeast(0.5f)
@@ -96,6 +99,7 @@ fun Window(
             alwaysOnTop = alwaysOnTop,
             focusable = focusable,
             isDialog = false,
+            coroutineContext = coroutineContext,
             onCloseRequestCallback = { currentOnCloseRequest() },
             onPreviewKeyEventCallback = { currentOnPreviewKeyEvent(it) },
             onKeyEventCallback = { currentOnKeyEvent(it) },
@@ -129,6 +133,7 @@ fun Window(
         window.onCloseRequestCallback = { currentOnCloseRequest() }
         window.onPreviewKeyEventCallback = { currentOnPreviewKeyEvent(it) }
         window.onKeyEventCallback = { currentOnKeyEvent(it) }
+        window.compositionLocalContext = compositionLocalContext
         window.exceptionHandler = exceptionHandlerFactory.exceptionHandler(window)
         if (window.title != title) window.title = title
         if (window.resizable != resizable) window.resizable = resizable
@@ -179,7 +184,8 @@ fun Window(
     }
 
     DisposableEffect(window) {
-        window.setContent(parentComposition) {
+        window.compositionLocalContext = compositionLocalContext
+        window.setContent {
             scope.currentContent()
         }
         window.visible = visible

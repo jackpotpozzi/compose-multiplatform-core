@@ -64,6 +64,7 @@ import platform.windows.WPARAM
 
 internal const val WM_APP_WAKEUP: UInt = 0x8001u // WM_APP + 1
 internal const val WM_APP_TRAY: UInt = 0x8002u   // WM_APP + 2
+private const val MAX_TASKS_PER_TURN = 1024
 
 private fun wakeupWndProc(
     hwnd: HWND?,
@@ -216,37 +217,76 @@ internal class Win32MainDispatcher : MainCoroutineDispatcher(), Delay {
         }
     }
 
-    fun drainTasks() {
+    private fun promoteDueDelayedTasksLocked(nowMillis: Long) {
+        if (delayedQueue.isEmpty()) return
+        var idx = 0
+        val ready = mutableListOf<DelayedTask>()
+        while (idx < delayedQueue.size) {
+            val t = delayedQueue[idx]
+            if (t.cancelled) {
+                delayedQueue.removeAt(idx)
+            } else if (t.runAtMillis <= nowMillis) {
+                delayedQueue.removeAt(idx)
+                ready.add(t)
+            } else {
+                idx++
+            }
+        }
+        if (ready.size > 1) {
+            ready.sortWith(compareBy<DelayedTask> { it.runAtMillis }.thenBy { it.sequence })
+        }
+        for (t in ready) {
+            immediateQueue.addLast(t.runnable)
+        }
+    }
+
+    private fun hasDueDelayedTasksLocked(nowMillis: Long): Boolean {
+        for (task in delayedQueue) {
+            if (!task.cancelled && task.runAtMillis <= nowMillis) return true
+        }
+        return false
+    }
+
+    fun drainTasks(): Int {
         wakeupPosted.value = false
         val now = Win32Clock.monotonicTimeMillis()
-        while (true) {
-            val next = synchronized(lock) {
-                // Promote all due delayed tasks
-                if (delayedQueue.isNotEmpty()) {
-                    var idx = 0
-                    val ready = mutableListOf<DelayedTask>()
-                    while (idx < delayedQueue.size) {
-                        val t = delayedQueue[idx]
-                        if (t.cancelled) {
-                            delayedQueue.removeAt(idx)
-                        } else if (t.runAtMillis <= now) {
-                            delayedQueue.removeAt(idx)
-                            ready.add(t)
-                        } else {
-                            idx++
-                        }
-                    }
-                    if (ready.size > 1) {
-                        ready.sortWith(compareBy<DelayedTask> { it.runAtMillis }.thenBy { it.sequence })
-                    }
-                    for (t in ready) {
-                        immediateQueue.addLast(t.runnable)
+        val batch = synchronized(lock) {
+            promoteDueDelayedTasksLocked(now)
+            val count = immediateQueue.size.coerceAtMost(MAX_TASKS_PER_TURN)
+            if (count == 0) {
+                emptyList()
+            } else {
+                val snapshot = ArrayList<Runnable>(count)
+                repeat(count) {
+                    snapshot.add(immediateQueue.removeFirst())
+                }
+                snapshot
+            }
+        }
+        var executed = 0
+        try {
+            while (executed < batch.size) {
+                val task = batch[executed++]
+                task.run()
+            }
+        } catch (t: Throwable) {
+            if (executed < batch.size) {
+                synchronized(lock) {
+                    for (j in batch.size - 1 downTo executed) {
+                        immediateQueue.addFirst(batch[j])
                     }
                 }
-                immediateQueue.removeFirstOrNull()
-            } ?: break
-            next.run()
+            }
+            throw t
+        } finally {
+            val hasMore = synchronized(lock) {
+                immediateQueue.isNotEmpty() || hasDueDelayedTasksLocked(Win32Clock.monotonicTimeMillis())
+            }
+            if (hasMore) {
+                wakeUp()
+            }
         }
+        return executed
     }
 
     private fun nextWaitTimeoutMillis(): UInt {

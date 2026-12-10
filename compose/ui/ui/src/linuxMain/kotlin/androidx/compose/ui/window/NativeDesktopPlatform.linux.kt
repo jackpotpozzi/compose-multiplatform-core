@@ -167,6 +167,7 @@ internal actual object NativeDesktopPlatform {
                 widthPx = widthPx,
                 heightPx = heightPx,
                 undecorated = undecorated,
+                transparent = transparent,
                 resizable = resizable,
                 callbacks = callbacks,
             )
@@ -179,6 +180,7 @@ internal actual object NativeDesktopPlatform {
                 xPx = xPx,
                 yPx = yPx,
                 undecorated = undecorated,
+                transparent = transparent,
                 resizable = resizable,
                 alwaysOnTop = alwaysOnTop,
                 focusable = focusable,

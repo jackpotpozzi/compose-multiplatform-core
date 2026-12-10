@@ -350,7 +350,7 @@ internal class Win32Window(
     initialXPx: Int?,
     initialYPx: Int?,
     undecorated: Boolean,
-    @Suppress("UNUSED_PARAMETER") transparent: Boolean,
+    private val transparent: Boolean,
     resizable: Boolean,
     alwaysOnTop: Boolean,
     focusable: Boolean,
@@ -440,7 +440,7 @@ internal class Win32Window(
 
         val preferSoftware = NativeDesktopPlatform.getEnv("COMPOSE_RENDER_API")
             ?.equals("SOFTWARE", ignoreCase = true) == true
-        renderer = createWin32SurfaceRenderer(hwnd, preferSoftware)
+        renderer = createWin32SurfaceRenderer(hwnd, preferSoftware, transparent)
     }
 
     override val nativeHandle: Long
@@ -714,7 +714,7 @@ internal class Win32Window(
                 try {
                     currentRenderer.dispose()
                 } catch (_: Throwable) {}
-                val fallback = Win32SoftwareRenderer(hwnd)
+                val fallback = Win32SoftwareRenderer(hwnd, transparent)
                 renderer = fallback
                 fallback.render(_contentSizePx.width, _contentSizePx.height, draw, onSnapshot)
             }

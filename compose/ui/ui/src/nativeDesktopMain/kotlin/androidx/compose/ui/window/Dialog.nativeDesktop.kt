@@ -21,9 +21,10 @@ import androidx.compose.runtime.ComposableOpenTarget
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.currentCompositionLocalContext
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCompositionContext
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.graphics.painter.Painter
@@ -71,7 +72,8 @@ fun DialogWindow(
     val currentOnKeyEvent by rememberUpdatedState(onKeyEvent)
     val currentContent by rememberUpdatedState(content)
     val exceptionHandlerFactory = LocalWindowExceptionHandlerFactory.current
-    val parentComposition = rememberCompositionContext()
+    val compositionLocalContext by rememberUpdatedState(currentCompositionLocalContext)
+    val coroutineContext = rememberCoroutineScope().coroutineContext
 
     val dialog = remember {
         val defaultDensity = NativeDesktopPlatform.defaultDensity.coerceAtLeast(0.5f)
@@ -107,6 +109,7 @@ fun DialogWindow(
             resizable = resizable,
             alwaysOnTop = alwaysOnTop || modalityType != DialogModalityType.Modeless,
             focusable = focusable,
+            coroutineContext = coroutineContext,
             onCloseRequestCallback = { currentOnCloseRequest() },
             onPreviewKeyEventCallback = { currentOnPreviewKeyEvent(it) },
             onKeyEventCallback = { currentOnKeyEvent(it) },
@@ -134,6 +137,7 @@ fun DialogWindow(
         dialog.onCloseRequestCallback = { currentOnCloseRequest() }
         dialog.onPreviewKeyEventCallback = { currentOnPreviewKeyEvent(it) }
         dialog.onKeyEventCallback = { currentOnKeyEvent(it) }
+        dialog.compositionLocalContext = compositionLocalContext
         dialog.exceptionHandler = exceptionHandlerFactory.exceptionHandler(dialog)
         if (dialog.title != title) dialog.title = title
         if (dialog.resizable != resizable) dialog.resizable = resizable
@@ -169,7 +173,8 @@ fun DialogWindow(
     }
 
     DisposableEffect(dialog) {
-        dialog.setContent(parentComposition) {
+        dialog.compositionLocalContext = compositionLocalContext
+        dialog.setContent {
             scope.currentContent()
         }
         dialog.visible = visible

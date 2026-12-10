@@ -981,6 +981,7 @@ internal class LinuxWaylandConnection private constructor(
         widthPx: Int,
         heightPx: Int,
         undecorated: Boolean,
+        transparent: Boolean,
         resizable: Boolean,
         callbacks: NativeWindowCallbacks,
     ): LinuxWaylandWindow {
@@ -992,6 +993,7 @@ internal class LinuxWaylandConnection private constructor(
             initialWidthPx = widthPx,
             initialHeightPx = heightPx,
             undecorated = undecorated,
+            transparent = transparent,
             resizable = resizable,
             callbacks = callbacks,
             onWakeUp = { dispatcher.wakeUp() },
@@ -1055,6 +1057,7 @@ internal class LinuxWaylandWindow(
     initialWidthPx: Int,
     initialHeightPx: Int,
     undecorated: Boolean,
+    private val transparent: Boolean,
     resizable: Boolean,
     internal val callbacks: NativeWindowCallbacks,
     private val onWakeUp: () -> Unit,
@@ -1063,6 +1066,7 @@ internal class LinuxWaylandWindow(
     internal var isDisposed = false
     internal var needsFrame = true
     internal var configured = false
+    private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
 
     private val selfRef: StableRef<LinuxWaylandWindow> = StableRef.create(this)
     internal val wlSurface: COpaquePointer
@@ -1508,7 +1512,14 @@ internal class LinuxWaylandWindow(
             surfaceHeight = height
         }
         val surf = gpuSurface ?: return
-        draw(surf.canvas, width, height)
+        val canvas = surf.canvas
+        val saveCount = canvas.save()
+        try {
+            canvas.clear(clearColorArgb)
+            draw(canvas, width, height)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
         ctx.flushAndSubmit(surf, syncCpu = onSnapshot != null)
         onSnapshot?.invoke(surf)
         eglLib.eglSwapBuffers(dpy, eSurf)
@@ -1532,8 +1543,14 @@ internal class LinuxWaylandWindow(
         }
         val surf = shmSurface ?: return
         val bmp = shmBitmap ?: return
-        surf.canvas.clear(0xFF000000.toInt())
-        draw(surf.canvas, width, height)
+        val canvas = surf.canvas
+        val saveCount = canvas.save()
+        try {
+            canvas.clear(clearColorArgb)
+            draw(canvas, width, height)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
         surf.flush()
         onSnapshot?.invoke(surf)
 

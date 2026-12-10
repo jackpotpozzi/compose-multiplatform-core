@@ -18,6 +18,8 @@ package androidx.compose.ui.window
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionContext
+import androidx.compose.runtime.CompositionLocalContext
+import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -51,10 +53,17 @@ import androidx.compose.ui.unit.toDpSize
 import androidx.compose.ui.unit.toSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.enableSavedStateHandles
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.EncodedImageFormat
+import org.jetbrains.skia.Image
+import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.Surface
 
 @Stable
@@ -97,6 +106,7 @@ open class ComposeWindow internal constructor(
     alwaysOnTop: Boolean = false,
     focusable: Boolean = true,
     isDialog: Boolean = false,
+    coroutineContext: CoroutineContext = EmptyCoroutineContext,
     internal var onCloseRequestCallback: () -> Unit = {},
     internal var onPreviewKeyEventCallback: (KeyEvent) -> Boolean = { false },
     internal var onKeyEventCallback: (KeyEvent) -> Boolean = { false },
@@ -125,7 +135,20 @@ open class ComposeWindow internal constructor(
         }
     }
 
-    private val frameRecomposer = FrameRecomposer(NativeDesktopPlatform.mainDispatcher) {
+    private val windowCoroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        val handler = exceptionHandler
+        if (handler != null) {
+            handler.onException(throwable)
+        } else {
+            throw throwable
+        }
+    }
+
+    private val frameRecomposer = FrameRecomposer(
+        coroutineContext.minusKey(MonotonicFrameClock) +
+            NativeDesktopPlatform.mainDispatcher +
+            windowCoroutineExceptionHandler
+    ) {
         if (!isDisposed) {
             backend.requestFrame()
         }
@@ -387,6 +410,14 @@ open class ComposeWindow internal constructor(
     val density: Density
         get() = scene.density
 
+    var compositionLocalContext: CompositionLocalContext?
+        get() = if (isDisposed) null else scene.compositionLocalContext
+        set(value) {
+            if (!isDisposed) {
+                scene.compositionLocalContext = value
+            }
+        }
+
     fun requestFocus() {
         if (!isDisposed) backend.requestFocus()
     }
@@ -495,21 +526,7 @@ open class ComposeWindow internal constructor(
     }
 
     private fun saveSurfaceAsPng(surface: Surface, path: String): Boolean {
-        return try {
-            val image = surface.makeImageSnapshot()
-            try {
-                val data = image.encodeToData(EncodedImageFormat.PNG) ?: return false
-                try {
-                    NativeDesktopPlatform.writeBytesToFile(path, data.bytes)
-                } finally {
-                    data.close()
-                }
-            } finally {
-                image.close()
-            }
-        } catch (_: Throwable) {
-            false
-        }
+        return saveSurfaceAsPngFile(surface, path)
     }
 
     @OptIn(ExperimentalComposeUiApi::class)
@@ -538,6 +555,7 @@ class ComposeDialog internal constructor(
     resizable: Boolean = true,
     alwaysOnTop: Boolean = false,
     focusable: Boolean = true,
+    coroutineContext: CoroutineContext = EmptyCoroutineContext,
     onCloseRequestCallback: () -> Unit = {},
     onPreviewKeyEventCallback: (KeyEvent) -> Boolean = { false },
     onKeyEventCallback: (KeyEvent) -> Boolean = { false },
@@ -554,8 +572,85 @@ class ComposeDialog internal constructor(
     alwaysOnTop = alwaysOnTop,
     focusable = focusable,
     isDialog = true,
+    coroutineContext = coroutineContext,
     onCloseRequestCallback = onCloseRequestCallback,
     onPreviewKeyEventCallback = onPreviewKeyEventCallback,
     onKeyEventCallback = onKeyEventCallback,
     onStateSyncFromPlatform = onStateSyncFromPlatform,
 )
+
+internal fun encodeSurfaceAsPngViaReadPixels(surface: Surface): ByteArray? {
+    val width = surface.width
+    val height = surface.height
+    if (width <= 0 || height <= 0) return null
+
+    val gpuContext = surface.recordingContext
+    if (gpuContext != null) {
+        gpuContext.flushAndSubmit(surface, syncCpu = true)
+    } else {
+        surface.flushAndSubmit(syncCpu = true)
+    }
+
+    val rasterBitmap = Bitmap()
+    return try {
+        val info = ImageInfo.makeN32Premul(width, height, ColorSpace.sRGB)
+        if (!rasterBitmap.allocPixels(info)) return null
+        if (!surface.readPixels(rasterBitmap, 0, 0)) return null
+        val rasterImage = Image.makeFromBitmap(rasterBitmap)
+        try {
+            val data = rasterImage.encodeToData(EncodedImageFormat.PNG) ?: return null
+            try {
+                data.bytes
+            } finally {
+                data.close()
+            }
+        } finally {
+            rasterImage.close()
+        }
+    } catch (_: Throwable) {
+        null
+    } finally {
+        rasterBitmap.close()
+    }
+}
+
+internal fun encodeSurfaceAsPngBytes(surface: Surface): ByteArray? {
+    val width = surface.width
+    val height = surface.height
+    if (width <= 0 || height <= 0) return null
+
+    // Skiko native Image.encodeToData(PNG) returns null for GPU texture-backed SkImages,
+    // so GPU surfaces (WGL OpenGL / X11 GLX / Wayland EGL) must read back into a CPU raster
+    // Bitmap first. Skia readPixels automatically handles BOTTOM_LEFT framebuffer flipping.
+    if (surface.recordingContext != null) {
+        return encodeSurfaceAsPngViaReadPixels(surface)
+    }
+
+    return try {
+        val image = surface.makeImageSnapshot()
+        try {
+            val data = image.encodeToData(EncodedImageFormat.PNG)
+            if (data != null) {
+                try {
+                    return data.bytes
+                } finally {
+                    data.close()
+                }
+            }
+        } finally {
+            image.close()
+        }
+        encodeSurfaceAsPngViaReadPixels(surface)
+    } catch (_: Throwable) {
+        encodeSurfaceAsPngViaReadPixels(surface)
+    }
+}
+
+internal fun saveSurfaceAsPngFile(surface: Surface, path: String): Boolean {
+    val bytes = encodeSurfaceAsPngBytes(surface) ?: return false
+    return try {
+        NativeDesktopPlatform.writeBytesToFile(path, bytes)
+    } catch (_: Throwable) {
+        false
+    }
+}

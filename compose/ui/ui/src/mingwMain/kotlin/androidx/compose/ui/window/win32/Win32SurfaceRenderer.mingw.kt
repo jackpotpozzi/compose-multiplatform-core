@@ -53,13 +53,9 @@ import org.jetbrains.skia.Surface
 import org.jetbrains.skia.SurfaceColorFormat
 import org.jetbrains.skia.SurfaceOrigin
 import org.jetbrains.skia.SurfaceProps
-import platform.opengl32.GL_COLOR_BUFFER_BIT
 import platform.opengl32.GL_RENDERER
 import platform.opengl32.GL_VENDOR
-import platform.opengl32.glClear
-import platform.opengl32.glClearColor
 import platform.opengl32.glGetString
-import platform.opengl32.glViewport
 import platform.windows.BI_RGB
 import platform.windows.BITMAPINFO
 import platform.windows.ChoosePixelFormat
@@ -145,12 +141,13 @@ internal interface Win32SurfaceRenderer {
 internal fun createWin32SurfaceRenderer(
     hwnd: HWND,
     preferSoftware: Boolean,
+    transparent: Boolean = false,
 ): Win32SurfaceRenderer {
     if (!preferSoftware) {
-        val gpuRenderer = tryCreateWin32OpenGLRenderer(hwnd)
+        val gpuRenderer = tryCreateWin32OpenGLRenderer(hwnd, transparent)
         if (gpuRenderer != null) return gpuRenderer
     }
-    return Win32SoftwareRenderer(hwnd)
+    return Win32SoftwareRenderer(hwnd, transparent)
 }
 
 private fun dummyWglWndProc(
@@ -235,7 +232,10 @@ private fun queryWglExtensions(): WglExtensions = memScoped {
     }
 }
 
-private fun tryCreateWin32OpenGLRenderer(hwnd: HWND): Win32OpenGLRenderer? {
+private fun tryCreateWin32OpenGLRenderer(
+    hwnd: HWND,
+    transparent: Boolean,
+): Win32OpenGLRenderer? {
     val extensions = queryWglExtensions()
     val hdc = GetDC(hwnd) ?: return null
     var hglrc: HGLRC? = null
@@ -328,7 +328,7 @@ private fun tryCreateWin32OpenGLRenderer(hwnd: HWND): Win32OpenGLRenderer? {
 
             extensions.swapIntervalExt?.invoke(1)
             directContext = DirectContext.makeGL()
-            return Win32OpenGLRenderer(hwnd, hdc, hglrc!!, directContext!!)
+            return Win32OpenGLRenderer(hwnd, hdc, hglrc!!, directContext!!, transparent)
         }
     } catch (_: Throwable) {
         try {
@@ -347,8 +347,10 @@ internal class Win32OpenGLRenderer(
     private val hdc: HDC,
     private val hglrc: HGLRC,
     private val directContext: DirectContext,
+    private val transparent: Boolean = false,
 ) : Win32SurfaceRenderer {
 
+    private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
     private var renderTarget: BackendRenderTarget? = null
     private var surface: Surface? = null
     private var surfaceWidth = 0
@@ -364,7 +366,6 @@ internal class Win32OpenGLRenderer(
         val safeH = height.coerceAtLeast(1)
         if (wglMakeCurrent(hdc, hglrc) == 0) return
 
-        glViewport(0, 0, safeW, safeH)
         if (surface == null || surfaceWidth != safeW || surfaceHeight != safeH) {
             surface?.close()
             renderTarget?.close()
@@ -398,10 +399,17 @@ internal class Win32OpenGLRenderer(
         }
 
         val currentSurface = surface ?: return
-        glClearColor(0f, 0f, 0f, 1f)
-        glClear(GL_COLOR_BUFFER_BIT.toUInt())
-
-        draw(currentSurface.canvas, safeW, safeH)
+        // Clear via Skia's Canvas rather than raw glClearColor/glClear/glViewport so Ganesh's
+        // cached GL state (especially GL_COLOR_CLEAR_VALUE for transparent saveLayer/BlurEffect
+        // offscreen FBOs) stays synchronized with the active OpenGL context.
+        val canvas = currentSurface.canvas
+        val saveCount = canvas.save()
+        try {
+            canvas.clear(clearColorArgb)
+            draw(canvas, safeW, safeH)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
         directContext.flushAndSubmit(currentSurface, syncCpu = onSnapshot != null)
         onSnapshot?.invoke(currentSurface)
         SwapBuffers(hdc)
@@ -423,7 +431,9 @@ internal class Win32OpenGLRenderer(
 
 internal class Win32SoftwareRenderer(
     private val hwnd: HWND,
+    private val transparent: Boolean = false,
 ) : Win32SurfaceRenderer {
+    private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
     private var surface: Surface? = null
     private var bitmap: Bitmap? = null
     private var surfaceWidth = 0
@@ -456,8 +466,13 @@ internal class Win32SoftwareRenderer(
         val currentSurface = surface ?: return
         val currentBitmap = bitmap ?: return
         val canvas = currentSurface.canvas
-        canvas.clear(0xFF000000.toInt())
-        draw(canvas, safeW, safeH)
+        val saveCount = canvas.save()
+        try {
+            canvas.clear(clearColorArgb)
+            draw(canvas, safeW, safeH)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
         currentSurface.flush()
         onSnapshot?.invoke(currentSurface)
 
