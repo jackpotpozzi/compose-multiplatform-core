@@ -99,8 +99,8 @@ internal actual fun createPlatformClipboardManager(): ClipboardManager =
 internal actual fun createPlatformClipboard(): Clipboard =
     NativeDesktopPlatformClipboard(getPlatformNativeClipboard())
 
-actual class ClipEntry internal constructor() {
-    actual val clipMetadata: ClipMetadata
+class NativeDesktopClipEntry internal constructor() {
+    val clipMetadata: ClipMetadata
         get() = TODO("ClipMetadata is not implemented. Consider using nativeClipboard")
 
     internal var plainText: String? = null
@@ -110,8 +110,10 @@ actual class ClipEntry internal constructor() {
 
     companion object {
         @ExperimentalComposeUiApi
-        fun withPlainText(text: String): ClipEntry = ClipEntry().apply {
+        fun withPlainText(text: String): NativeDesktopClipEntry = NativeDesktopClipEntry().apply {
             plainText = text
         }
     }
 }
+
+actual typealias ClipEntry = NativeDesktopClipEntry

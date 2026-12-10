@@ -712,7 +712,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun linuxArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("linuxArm64") {
             supportedPlatforms.add(PlatformIdentifier.LINUX_ARM_64)
-            if (project.enableLinux()) {
+            if (project.enableLinuxArm64()) {
                 kotlinExtension.linuxArm64 { block?.execute(this) }
             } else {
                 null
@@ -723,7 +723,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun linuxX64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("linuxX64") {
             supportedPlatforms.add(PlatformIdentifier.LINUX_X_64)
-            if (project.enableLinux()) {
+            if (project.enableLinuxX64()) {
                 kotlinExtension.linuxX64 { block?.execute(this) }
             } else {
                 null
@@ -733,7 +733,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     @JvmOverloads
     fun linuxX64Stubs(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? {
         supportedPlatforms.add(PlatformIdentifier.LINUX_X_64_STUBS)
-        return if (project.enableLinux()) {
+        return if (project.enableLinuxX64()) {
             kotlinExtension.linuxX64("linuxx64Stubs") {
                 block?.execute(this)
                 project.tasks.named("linuxx64StubsTest").configure {

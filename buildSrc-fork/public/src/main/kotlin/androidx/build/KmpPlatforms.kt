@@ -17,7 +17,6 @@
 package androidx.build
 
 import androidx.build.gradle.extraPropertyOrNull
-import java.util.Locale
 import org.gradle.api.Project
 import org.gradle.kotlin.dsl.create
 import org.gradle.kotlin.dsl.findByType
@@ -86,60 +85,122 @@ enum class PlatformIdentifier(val id: String, val group: PlatformGroup) {
     }
 }
 
-fun parseTargetPlatformsFlag(flag: String?): Set<PlatformGroup> {
-    if (flag.isNullOrBlank()) {
-        return PlatformGroup.enabledByDefault.toSortedSet()
+internal data class KmpTargetPlatformConfig(
+    val enabledGroups: Set<PlatformGroup>,
+    val disabledIdentifiers: Set<PlatformIdentifier>,
+    val explicitlyEnabledIdentifiers: Set<PlatformIdentifier>,
+) {
+    fun isGroupEnabled(group: PlatformGroup): Boolean =
+        enabledGroups.contains(group) || explicitlyEnabledIdentifiers.any { it.group == group }
+
+    fun isIdentifierEnabled(identifier: PlatformIdentifier): Boolean {
+        if (identifier in disabledIdentifiers) return false
+        if (identifier in explicitlyEnabledIdentifiers) return true
+        return if (identifier == PlatformIdentifier.DESKTOP) {
+            enabledGroups.contains(PlatformGroup.DESKTOP)
+        } else {
+            enabledGroups.contains(identifier.group)
+        }
     }
-    val enabled = PlatformGroup.enabledByDefault.toMutableList()
-    flag.split(",").forEach {
-        val directive = it.firstOrNull() ?: ""
-        val platform = it.drop(1)
-        when (directive) {
-            '+' -> enabled.addAll(matchingPlatformGroups(platform))
-            '-' -> enabled.removeAll(matchingPlatformGroups(platform))
+}
+
+internal fun parseTargetPlatformConfig(flag: String?): KmpTargetPlatformConfig {
+    if (flag.isNullOrBlank()) {
+        return KmpTargetPlatformConfig(
+            enabledGroups = PlatformGroup.enabledByDefault.toSortedSet(),
+            disabledIdentifiers = emptySet(),
+            explicitlyEnabledIdentifiers = emptySet(),
+        )
+    }
+    val enabledGroups = PlatformGroup.enabledByDefault.toMutableSet()
+    val disabledIdentifiers = mutableSetOf<PlatformIdentifier>()
+    val explicitlyEnabledIdentifiers = mutableSetOf<PlatformIdentifier>()
+    flag.split(",").forEach { rawToken ->
+        val token = rawToken.trim()
+        val directive = token.firstOrNull() ?: ""
+        val platform = token.drop(1)
+        val matchedGroups = matchingPlatformGroupsOrNull(platform)
+        val matchedIdentifier =
+            if (matchedGroups == null) matchingPlatformIdentifierOrNull(platform) else null
+        when {
+            directive == '+' && matchedGroups != null -> {
+                enabledGroups.addAll(matchedGroups)
+                disabledIdentifiers.removeAll { it.group in matchedGroups }
+            }
+            directive == '-' && matchedGroups != null -> {
+                enabledGroups.removeAll(matchedGroups)
+                explicitlyEnabledIdentifiers.removeAll { it.group in matchedGroups }
+            }
+            directive == '+' && matchedIdentifier != null -> {
+                disabledIdentifiers.remove(matchedIdentifier)
+                explicitlyEnabledIdentifiers.add(matchedIdentifier)
+            }
+            directive == '-' && matchedIdentifier != null -> {
+                disabledIdentifiers.add(matchedIdentifier)
+                explicitlyEnabledIdentifiers.remove(matchedIdentifier)
+            }
             else -> {
                 throw RuntimeException("Invalid value $flag for $ENABLED_KMP_TARGET_PLATFORMS")
             }
         }
     }
-    return enabled.toSortedSet()
+    return KmpTargetPlatformConfig(
+        enabledGroups = enabledGroups.toSortedSet(),
+        disabledIdentifiers = disabledIdentifiers,
+        explicitlyEnabledIdentifiers = explicitlyEnabledIdentifiers,
+    )
 }
 
-private fun matchingPlatformGroups(flag: String) =
-    if (flag == "native") {
+fun parseTargetPlatformsFlag(flag: String?): Set<PlatformGroup> =
+    parseTargetPlatformConfig(flag).enabledGroups
+
+private fun matchingPlatformGroupsOrNull(flag: String): List<PlatformGroup>? =
+    if (flag.equals("native", ignoreCase = true)) {
         PlatformGroup.native
     } else {
-        listOf(PlatformGroup.valueOf(flag.uppercase(Locale.getDefault())))
+        PlatformGroup.entries.firstOrNull { it.name.equals(flag, ignoreCase = true) }?.let(::listOf)
     }
 
-private val Project.enabledKmpPlatforms: Set<PlatformGroup>
+private fun matchingPlatformIdentifierOrNull(flag: String): PlatformIdentifier? =
+    PlatformIdentifier.entries.firstOrNull {
+        it.id.equals(flag, ignoreCase = true) || it.name.equals(flag, ignoreCase = true)
+    }
+
+private val Project.kmpPlatformConfig: KmpTargetPlatformConfig
     get() {
         val extension: KmpPlatformsExtension =
             extensions.findByType() ?: extensions.create("androidx.build.KmpPlatforms", this)
-        return extension.enabledKmpPlatforms
+        return extension.kmpPlatformConfig
     }
 
 /** Extension used to store parsed KMP configuration information. */
 private open class KmpPlatformsExtension(project: Project) {
-    val enabledKmpPlatforms =
-        parseTargetPlatformsFlag(
+    val kmpPlatformConfig =
+        parseTargetPlatformConfig(
             project.extraPropertyOrNull(ENABLED_KMP_TARGET_PLATFORMS) as? String
         )
 }
 
-fun Project.enableJs(): Boolean = enabledKmpPlatforms.contains(PlatformGroup.JS)
+fun Project.isPlatformEnabled(identifier: PlatformIdentifier): Boolean =
+    kmpPlatformConfig.isIdentifierEnabled(identifier)
+
+fun Project.enableJs(): Boolean = kmpPlatformConfig.isGroupEnabled(PlatformGroup.JS)
 
 fun Project.enableAndroidNative(): Boolean =
-    enabledKmpPlatforms.contains(PlatformGroup.ANDROID_NATIVE)
+    kmpPlatformConfig.isGroupEnabled(PlatformGroup.ANDROID_NATIVE)
 
-fun Project.enableMac(): Boolean = enabledKmpPlatforms.contains(PlatformGroup.MAC)
+fun Project.enableMac(): Boolean = kmpPlatformConfig.isGroupEnabled(PlatformGroup.MAC)
 
-fun Project.enableWindows(): Boolean = enabledKmpPlatforms.contains(PlatformGroup.WINDOWS)
+fun Project.enableWindows(): Boolean = isPlatformEnabled(PlatformIdentifier.MINGW_X_64)
 
-fun Project.enableLinux(): Boolean = enabledKmpPlatforms.contains(PlatformGroup.LINUX)
+fun Project.enableLinuxX64(): Boolean = isPlatformEnabled(PlatformIdentifier.LINUX_X_64)
 
-fun Project.enableJvm(): Boolean = enabledKmpPlatforms.contains(PlatformGroup.JVM)
+fun Project.enableLinuxArm64(): Boolean = isPlatformEnabled(PlatformIdentifier.LINUX_ARM_64)
 
-fun Project.enableDesktop(): Boolean = enabledKmpPlatforms.contains(PlatformGroup.DESKTOP)
+fun Project.enableLinux(): Boolean = enableLinuxX64() || enableLinuxArm64()
 
-fun Project.enableWasmJs(): Boolean = enabledKmpPlatforms.contains(PlatformGroup.WASM)
+fun Project.enableJvm(): Boolean = kmpPlatformConfig.isGroupEnabled(PlatformGroup.JVM)
+
+fun Project.enableDesktop(): Boolean = kmpPlatformConfig.isGroupEnabled(PlatformGroup.DESKTOP)
+
+fun Project.enableWasmJs(): Boolean = kmpPlatformConfig.isGroupEnabled(PlatformGroup.WASM)

@@ -4,6 +4,14 @@
  */
 package org.jetbrains.androidx.build
 
+import androidx.build.enableDesktop
+import androidx.build.enableJs
+import androidx.build.enableJvm
+import androidx.build.enableLinuxArm64
+import androidx.build.enableLinuxX64
+import androidx.build.enableMac
+import androidx.build.enableWasmJs
+import androidx.build.enableWindows
 import org.gradle.api.DefaultTask
 import org.gradle.api.Project
 import org.gradle.api.tasks.CacheableTask
@@ -61,7 +69,9 @@ open class ComposePublishingTask : DefaultTask() {
         val project = rootProject.findProject(component.path) ?:
             throw IllegalArgumentException("Cannot find project ${component.path}")
 
-        val matchingPlatforms = component.supportedPlatforms.filter { it in targetPlatforms }
+        val matchingPlatforms = component.supportedPlatforms.filter {
+            it in targetPlatforms && project.isComposePlatformEnabled(it)
+        }
         if (matchingPlatforms.isEmpty()) return
 
         dependsOnComposeTask("${component.path}:publish${ComposePlatforms.KotlinMultiplatform.name}PublicationTo$repository")
@@ -91,5 +101,24 @@ open class ComposePublishingTask : DefaultTask() {
             }
         }
         return platform.name
+    }
+
+    private fun Project.isComposePlatformEnabled(platform: ComposePlatforms): Boolean = when (platform) {
+        ComposePlatforms.KotlinMultiplatform -> true
+        ComposePlatforms.Desktop -> enableDesktop()
+        ComposePlatforms.Android -> enableJvm()
+        ComposePlatforms.Js -> enableJs()
+        ComposePlatforms.WasmJs -> enableWasmJs()
+        ComposePlatforms.MacosArm64,
+        ComposePlatforms.IosArm64,
+        ComposePlatforms.IosSimulatorArm64,
+        ComposePlatforms.TvosArm64,
+        ComposePlatforms.TvosSimulatorArm64,
+        ComposePlatforms.WatchosArm64,
+        ComposePlatforms.WatchosArm32,
+        ComposePlatforms.WatchosSimulatorArm64 -> enableMac()
+        ComposePlatforms.LinuxX64 -> enableLinuxX64()
+        ComposePlatforms.LinuxArm64 -> enableLinuxArm64()
+        ComposePlatforms.MingwX64 -> enableWindows()
     }
 }

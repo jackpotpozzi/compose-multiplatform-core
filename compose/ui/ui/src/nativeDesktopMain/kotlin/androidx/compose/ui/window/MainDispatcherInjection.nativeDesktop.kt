@@ -24,10 +24,15 @@ import kotlinx.coroutines.MainCoroutineDispatcher
 private val mainDispatcherInjected = atomic(false)
 
 /**
+ * Platform-specific hook that injects [dispatcher] into [Dispatchers.Main] on Kotlin/Native
+ * targets where `kotlinx.coroutines.Dispatchers.injectMain` is exposed in the target klib.
+ */
+internal expect fun platformInjectMainDispatcher(dispatcher: MainCoroutineDispatcher)
+
+/**
  * Installs [NativeDesktopPlatform.mainDispatcher] as [Dispatchers.Main] if no main dispatcher
  * has been installed yet (for instance by a unit-test harness).
  */
-@Suppress("INVISIBLE_MEMBER", "INVISIBLE_REFERENCE")
 internal fun ensureMainDispatcherInjected() {
     if (!mainDispatcherInjected.compareAndSet(expect = false, update = true)) return
     val hasWorkingMain = try {
@@ -40,7 +45,7 @@ internal fun ensureMainDispatcherInjected() {
     if (!hasWorkingMain) {
         try {
             val dispatcher: MainCoroutineDispatcher = NativeDesktopPlatform.mainDispatcher
-            Dispatchers.injectMain(dispatcher)
+            platformInjectMainDispatcher(dispatcher)
         } catch (_: Throwable) {
             // Best-effort: if the runtime does not expose injectMain or already locked Main,
             // Compose still runs on NativeDesktopPlatform.mainDispatcher directly.
