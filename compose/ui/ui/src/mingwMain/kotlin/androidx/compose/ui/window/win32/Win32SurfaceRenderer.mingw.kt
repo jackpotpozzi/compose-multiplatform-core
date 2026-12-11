@@ -21,12 +21,12 @@ package androidx.compose.ui.window.win32
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.COpaquePointerVar
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.FloatVar
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UIntVar
-import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
@@ -35,13 +35,12 @@ import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.set
+import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
-import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.cinterop.wcstr
 import org.jetbrains.skia.BackendRenderTarget
-import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorSpace
@@ -53,19 +52,30 @@ import org.jetbrains.skia.Surface
 import org.jetbrains.skia.SurfaceColorFormat
 import org.jetbrains.skia.SurfaceOrigin
 import org.jetbrains.skia.SurfaceProps
+import org.jetbrains.skiko.NativeWin32Direct3DContext
+import org.jetbrains.skiko.Win32Direct3DGpuPreference
 import platform.opengl32.GL_RENDERER
 import platform.opengl32.GL_VENDOR
 import platform.opengl32.glGetString
-import platform.windows.BI_RGB
 import platform.windows.BITMAPINFO
+import platform.windows.BITMAPINFOHEADER
+import platform.windows.BI_RGB
+import platform.windows.BitBlt
 import platform.windows.ChoosePixelFormat
+import platform.windows.CreateCompatibleDC
+import platform.windows.CreateDIBSection
 import platform.windows.CreateWindowExW
 import platform.windows.DIB_RGB_COLORS
 import platform.windows.DefWindowProcW
+import platform.windows.DeleteDC
+import platform.windows.DeleteObject
 import platform.windows.DestroyWindow
+import platform.windows.GdiFlush
 import platform.windows.GetDC
 import platform.windows.GetModuleHandleW
+import platform.windows.HBITMAP
 import platform.windows.HDC
+import platform.windows.HGDIOBJ
 import platform.windows.HGLRC
 import platform.windows.HWND
 import platform.windows.LPARAM
@@ -79,8 +89,8 @@ import platform.windows.PIXELFORMATDESCRIPTOR
 import platform.windows.RegisterClassExW
 import platform.windows.ReleaseDC
 import platform.windows.SRCCOPY
+import platform.windows.SelectObject
 import platform.windows.SetPixelFormat
-import platform.windows.StretchDIBits
 import platform.windows.SwapBuffers
 import platform.windows.UINT
 import platform.windows.WNDCLASSEXW
@@ -129,15 +139,36 @@ private typealias WglCreateContextAttribsArbFn = CPointer<CFunction<(
 
 private typealias WglSwapIntervalExtFn = CPointer<CFunction<(Int) -> Int>>
 
+internal enum class Win32RenderApi {
+    AUTO,
+    DIRECT3D,
+    OPENGL,
+    SOFTWARE,
+}
+
+internal fun parseWin32RenderApi(raw: String?): Win32RenderApi {
+    return when (raw?.trim()?.uppercase()) {
+        null, "", "AUTO" -> Win32RenderApi.AUTO
+        "DIRECT3D", "D3D", "D3D12" -> Win32RenderApi.DIRECT3D
+        "OPENGL", "GL" -> Win32RenderApi.OPENGL
+        "SOFTWARE", "SW" -> Win32RenderApi.SOFTWARE
+        else -> Win32RenderApi.AUTO
+    }
+}
+
+internal class Win32RendererFailureException(message: String, cause: Throwable? = null) :
+    RuntimeException(message, cause)
+
 internal interface Win32SurfaceRenderer {
     val isGpuAccelerated: Boolean
+    val apiName: String
 
     fun render(
         width: Int,
         height: Int,
         draw: (Canvas, Int, Int) -> Unit,
         onSnapshot: ((Surface) -> Unit)? = null,
-        swapInterval: Int = 1,
+        swapInterval: Int = 0,
     )
 
     fun dispose()
@@ -145,14 +176,178 @@ internal interface Win32SurfaceRenderer {
 
 internal fun createWin32SurfaceRenderer(
     hwnd: HWND,
-    preferSoftware: Boolean,
+    initialWidth: Int,
+    initialHeight: Int,
+    renderApi: Win32RenderApi = Win32RenderApi.AUTO,
     transparent: Boolean = false,
 ): Win32SurfaceRenderer {
-    if (!preferSoftware) {
-        val gpuRenderer = tryCreateWin32OpenGLRenderer(hwnd, transparent)
-        if (gpuRenderer != null) return gpuRenderer
+    return when (renderApi) {
+        Win32RenderApi.SOFTWARE -> Win32SoftwareRenderer(hwnd, transparent)
+        Win32RenderApi.OPENGL -> {
+            tryCreateWin32OpenGLRenderer(hwnd, transparent)
+                ?: Win32SoftwareRenderer(hwnd, transparent)
+        }
+        Win32RenderApi.AUTO, Win32RenderApi.DIRECT3D -> {
+            tryCreateWin32Direct3DRenderer(hwnd, initialWidth, initialHeight, transparent)
+                ?: tryCreateWin32OpenGLRenderer(hwnd, transparent)
+                ?: Win32SoftwareRenderer(hwnd, transparent)
+        }
     }
-    return Win32SoftwareRenderer(hwnd, transparent)
+}
+
+internal fun tryCreateWin32Direct3DRenderer(
+    hwnd: HWND,
+    width: Int,
+    height: Int,
+    transparent: Boolean,
+): Win32Direct3DRenderer? {
+    val surfaceProps = SurfaceProps(pixelGeometry = PixelGeometry.UNKNOWN)
+    val context = NativeWin32Direct3DContext.createOrNull(
+        hwnd = hwnd,
+        width = width.coerceAtLeast(1),
+        height = height.coerceAtLeast(1),
+        transparent = transparent,
+        gpuPreference = Win32Direct3DGpuPreference.HIGH_PERFORMANCE,
+        surfaceProps = surfaceProps,
+    ) ?: return null
+    return Win32Direct3DRenderer(
+        hwnd = hwnd,
+        initialContext = context,
+        transparent = transparent,
+        surfaceProps = surfaceProps,
+    )
+}
+
+internal class Win32Direct3DRenderer(
+    private val hwnd: HWND,
+    initialContext: NativeWin32Direct3DContext,
+    private val transparent: Boolean = false,
+    private val surfaceProps: SurfaceProps = SurfaceProps(pixelGeometry = PixelGeometry.UNKNOWN),
+) : Win32SurfaceRenderer {
+
+    override val isGpuAccelerated: Boolean = true
+    override val apiName: String = "DIRECT3D"
+
+    private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
+    private var context: NativeWin32Direct3DContext? = initialContext
+    private var hasAttemptedRecovery: Boolean = false
+
+    // Internal test hooks for verifying mid-session device-loss recreation and fallback.
+    internal var simulateDeviceLostOnceForTest: Boolean = false
+    internal var simulateRecreationFailureForTest: Boolean = false
+
+    internal val adapterName: String
+        get() = context?.adapterName.orEmpty()
+
+    internal val isDirectCompositionActive: Boolean
+        get() = context?.isDirectCompositionActive == true
+
+    internal val isAllowTearingEnabled: Boolean
+        get() = context?.isAllowTearingEnabled == true
+
+    internal val isDeviceLost: Boolean
+        get() = context?.isDeviceLost != false
+
+    internal val currentWidth: Int
+        get() = context?.width ?: 0
+
+    internal val currentHeight: Int
+        get() = context?.height ?: 0
+
+    internal val recoveryAttempted: Boolean
+        get() = hasAttemptedRecovery
+
+    override fun render(
+        width: Int,
+        height: Int,
+        draw: (Canvas, Int, Int) -> Unit,
+        onSnapshot: ((Surface) -> Unit)?,
+        swapInterval: Int,
+    ) {
+        val safeW = width.coerceAtLeast(1)
+        val safeH = height.coerceAtLeast(1)
+        val desiredInterval = swapInterval.coerceIn(0, 1)
+
+        val simulatedLoss = simulateDeviceLostOnceForTest
+        if (simulatedLoss) {
+            simulateDeviceLostOnceForTest = false
+        }
+
+        val currentCtx = context
+        var needsRecovery = simulatedLoss || currentCtx == null || currentCtx.isDisposed || currentCtx.isDeviceLost
+
+        if (!needsRecovery && currentCtx != null) {
+            val result = currentCtx.renderFrame(
+                width = safeW,
+                height = safeH,
+                syncInterval = desiredInterval,
+                onSnapshot = onSnapshot,
+            ) { canvas, w, h ->
+                canvas.clear(clearColorArgb)
+                draw(canvas, w, h)
+            }
+            if (!currentCtx.isDeviceLost && !result.isDeviceLost && (result.isSuccess || result.isOccluded)) {
+                return
+            }
+            needsRecovery = true
+        }
+
+        if (needsRecovery) {
+            disposeContextQuietly()
+            if (!hasAttemptedRecovery) {
+                hasAttemptedRecovery = true
+                val recreated = if (simulateRecreationFailureForTest) {
+                    null
+                } else {
+                    NativeWin32Direct3DContext.createOrNull(
+                        hwnd = hwnd,
+                        width = safeW,
+                        height = safeH,
+                        transparent = transparent,
+                        gpuPreference = Win32Direct3DGpuPreference.HIGH_PERFORMANCE,
+                        surfaceProps = surfaceProps,
+                    )
+                }
+                if (recreated != null) {
+                    context = recreated
+                    val retryResult = recreated.renderFrame(
+                        width = safeW,
+                        height = safeH,
+                        syncInterval = desiredInterval,
+                        onSnapshot = onSnapshot,
+                    ) { canvas, w, h ->
+                        canvas.clear(clearColorArgb)
+                        draw(canvas, w, h)
+                    }
+                    if (!recreated.isDeviceLost &&
+                        !retryResult.isDeviceLost &&
+                        (retryResult.isSuccess || retryResult.isOccluded)
+                    ) {
+                        return
+                    }
+                    disposeContextQuietly()
+                }
+            }
+            throw Win32RendererFailureException(
+                "Direct3D 12 device lost or present failed; falling back to secondary renderer"
+            )
+        }
+    }
+
+    private fun disposeContextQuietly() {
+        val ctx = context
+        context = null
+        if (ctx != null) {
+            try {
+                ctx.dispose()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    override fun dispose() {
+        disposeContextQuietly()
+    }
 }
 
 private fun dummyWglWndProc(
@@ -176,74 +371,74 @@ private fun queryWglExtensions(): WglExtensions {
     val prevDc = wglGetCurrentDC()
     val prevCtx = wglGetCurrentContext()
     return memScoped {
-    val hInstance = GetModuleHandleW(null)
-    val className = "ComposeNativeWglDummy"
-    if (!dummyClassRegistered) {
-        val wc = alloc<WNDCLASSEXW>()
-        wc.cbSize = kotlinx.cinterop.sizeOf<WNDCLASSEXW>().toUInt()
-        wc.lpfnWndProc = staticCFunction(::dummyWglWndProc)
-        wc.hInstance = hInstance
-        wc.lpszClassName = className.wcstr.ptr
-        RegisterClassExW(wc.ptr)
-        dummyClassRegistered = true
-    }
-    val dummyHwnd = CreateWindowExW(
-        0u,
-        className.wcstr.ptr,
-        "".wcstr.ptr,
-        0u,
-        0, 0, 1, 1,
-        null,
-        null,
-        hInstance,
-        null,
-    ) ?: return WglExtensions(null, null, null)
-
-    val dummyDc = GetDC(dummyHwnd)
-    if (dummyDc == null) {
-        DestroyWindow(dummyHwnd)
-        return WglExtensions(null, null, null)
-    }
-
-    var dummyCtx: HGLRC? = null
-    try {
-        val pfd = alloc<PIXELFORMATDESCRIPTOR>()
-        pfd.nSize = kotlinx.cinterop.sizeOf<PIXELFORMATDESCRIPTOR>().toUShort()
-        pfd.nVersion = 1u
-        pfd.dwFlags = (PFD_DRAW_TO_WINDOW or PFD_SUPPORT_OPENGL or PFD_DOUBLEBUFFER).toUInt()
-        pfd.iPixelType = PFD_TYPE_RGBA.toUByte()
-        pfd.cColorBits = 32u
-        pfd.cAlphaBits = 8u
-        pfd.cDepthBits = 24u
-        pfd.cStencilBits = 8u
-        pfd.iLayerType = PFD_MAIN_PLANE.toUByte()
-
-        val fmt = ChoosePixelFormat(dummyDc, pfd.ptr)
-        if (fmt == 0 || SetPixelFormat(dummyDc, fmt, pfd.ptr) == 0) {
-            return WglExtensions(null, null, null)
+        val hInstance = GetModuleHandleW(null)
+        val className = "ComposeNativeWglDummy"
+        if (!dummyClassRegistered) {
+            val wc = alloc<WNDCLASSEXW>()
+            wc.cbSize = sizeOf<WNDCLASSEXW>().toUInt()
+            wc.lpfnWndProc = staticCFunction(::dummyWglWndProc)
+            wc.hInstance = hInstance
+            wc.lpszClassName = className.wcstr.ptr
+            RegisterClassExW(wc.ptr)
+            dummyClassRegistered = true
         }
-        dummyCtx = wglCreateContext(dummyDc) ?: return WglExtensions(null, null, null)
-        if (wglMakeCurrent(dummyDc, dummyCtx) == 0) {
+        val dummyHwnd = CreateWindowExW(
+            0u,
+            className.wcstr.ptr,
+            "".wcstr.ptr,
+            0u,
+            0, 0, 1, 1,
+            null,
+            null,
+            hInstance,
+            null,
+        ) ?: return WglExtensions(null, null, null)
+
+        val dummyDc = GetDC(dummyHwnd)
+        if (dummyDc == null) {
+            DestroyWindow(dummyHwnd)
             return WglExtensions(null, null, null)
         }
 
-        val chooseFn = wglGetProcAddress("wglChoosePixelFormatARB".cstr.ptr)
-            ?.reinterpret<CFunction<(HDC?, CPointer<IntVar>?, CPointer<FloatVar>?, UInt, CPointer<IntVar>?, CPointer<UIntVar>?) -> Int>>()
-        val createFn = wglGetProcAddress("wglCreateContextAttribsARB".cstr.ptr)
-            ?.reinterpret<CFunction<(HDC?, HGLRC?, CPointer<IntVar>?) -> HGLRC?>>()
-        val swapFn = wglGetProcAddress("wglSwapIntervalEXT".cstr.ptr)
-            ?.reinterpret<CFunction<(Int) -> Int>>()
-        WglExtensions(chooseFn, createFn, swapFn).also { cachedWglExtensions = it }
-    } finally {
-        wglMakeCurrent(prevDc, prevCtx)
-        if (dummyCtx != null) wglDeleteContext(dummyCtx)
-        ReleaseDC(dummyHwnd, dummyDc)
-        DestroyWindow(dummyHwnd)
-    }
+        var dummyCtx: HGLRC? = null
+        try {
+            val pfd = alloc<PIXELFORMATDESCRIPTOR>()
+            pfd.nSize = sizeOf<PIXELFORMATDESCRIPTOR>().toUShort()
+            pfd.nVersion = 1u
+            pfd.dwFlags = (PFD_DRAW_TO_WINDOW or PFD_SUPPORT_OPENGL or PFD_DOUBLEBUFFER).toUInt()
+            pfd.iPixelType = PFD_TYPE_RGBA.toUByte()
+            pfd.cColorBits = 32u
+            pfd.cAlphaBits = 8u
+            pfd.cDepthBits = 24u
+            pfd.cStencilBits = 8u
+            pfd.iLayerType = PFD_MAIN_PLANE.toUByte()
+
+            val fmt = ChoosePixelFormat(dummyDc, pfd.ptr)
+            if (fmt == 0 || SetPixelFormat(dummyDc, fmt, pfd.ptr) == 0) {
+                return WglExtensions(null, null, null)
+            }
+            dummyCtx = wglCreateContext(dummyDc) ?: return WglExtensions(null, null, null)
+            if (wglMakeCurrent(dummyDc, dummyCtx) == 0) {
+                return WglExtensions(null, null, null)
+            }
+
+            val chooseFn = wglGetProcAddress("wglChoosePixelFormatARB".cstr.ptr)
+                ?.reinterpret<CFunction<(HDC?, CPointer<IntVar>?, CPointer<FloatVar>?, UInt, CPointer<IntVar>?, CPointer<UIntVar>?) -> Int>>()
+            val createFn = wglGetProcAddress("wglCreateContextAttribsARB".cstr.ptr)
+                ?.reinterpret<CFunction<(HDC?, HGLRC?, CPointer<IntVar>?) -> HGLRC?>>()
+            val swapFn = wglGetProcAddress("wglSwapIntervalEXT".cstr.ptr)
+                ?.reinterpret<CFunction<(Int) -> Int>>()
+            WglExtensions(chooseFn, createFn, swapFn).also { cachedWglExtensions = it }
+        } finally {
+            wglMakeCurrent(prevDc, prevCtx)
+            if (dummyCtx != null) wglDeleteContext(dummyCtx)
+            ReleaseDC(dummyHwnd, dummyDc)
+            DestroyWindow(dummyHwnd)
+        }
     }
 }
 
-private fun tryCreateWin32OpenGLRenderer(
+internal fun tryCreateWin32OpenGLRenderer(
     hwnd: HWND,
     transparent: Boolean,
 ): Win32OpenGLRenderer? {
@@ -257,7 +452,7 @@ private fun tryCreateWin32OpenGLRenderer(
     try {
         memScoped {
             val pfd = alloc<PIXELFORMATDESCRIPTOR>()
-            pfd.nSize = kotlinx.cinterop.sizeOf<PIXELFORMATDESCRIPTOR>().toUShort()
+            pfd.nSize = sizeOf<PIXELFORMATDESCRIPTOR>().toUShort()
             pfd.nVersion = 1u
             pfd.dwFlags = (PFD_DRAW_TO_WINDOW or PFD_SUPPORT_OPENGL or PFD_DOUBLEBUFFER).toUInt()
             pfd.iPixelType = PFD_TYPE_RGBA.toUByte()
@@ -301,18 +496,26 @@ private fun tryCreateWin32OpenGLRenderer(
 
             val createArb = extensions.createContextAttribsArb
             if (createArb != null) {
-                // Prefer OpenGL 3.3 Core, then 3.2 Core, then compatibility
+                // Request OpenGL 3.0+ Compatibility profile first for broadest Skia Ganesh GL
+                // compatibility, then fall back to Core profile and legacy wglCreateContext.
                 val attempts = listOf(
+                    Triple(3, 3, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB),
+                    Triple(3, 2, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB),
+                    Triple(3, 0, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB),
+                    Triple(3, 0, 0),
                     Triple(3, 3, WGL_CONTEXT_CORE_PROFILE_BIT_ARB),
                     Triple(3, 2, WGL_CONTEXT_CORE_PROFILE_BIT_ARB),
-                    Triple(3, 3, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB),
                 )
                 for ((major, minor, profile) in attempts) {
                     val ctxAttribs = allocArray<IntVar>(7)
                     ctxAttribs[0] = WGL_CONTEXT_MAJOR_VERSION_ARB; ctxAttribs[1] = major
                     ctxAttribs[2] = WGL_CONTEXT_MINOR_VERSION_ARB; ctxAttribs[3] = minor
-                    ctxAttribs[4] = WGL_CONTEXT_PROFILE_MASK_ARB; ctxAttribs[5] = profile
-                    ctxAttribs[6] = 0
+                    if (profile != 0) {
+                        ctxAttribs[4] = WGL_CONTEXT_PROFILE_MASK_ARB; ctxAttribs[5] = profile
+                        ctxAttribs[6] = 0
+                    } else {
+                        ctxAttribs[4] = 0
+                    }
                     hglrc = createArb(hdc, null, ctxAttribs)
                     if (hglrc != null) break
                 }
@@ -358,7 +561,8 @@ private fun tryCreateWin32OpenGLRenderer(
         try {
             directContext?.abandon()
             directContext?.close()
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+        }
         wglMakeCurrent(prevDc, prevCtx)
         if (hglrc != null) wglDeleteContext(hglrc)
         ReleaseDC(hwnd, hdc)
@@ -376,12 +580,21 @@ internal class Win32OpenGLRenderer(
 ) : Win32SurfaceRenderer {
 
     override val isGpuAccelerated: Boolean = true
+    override val apiName: String = "OPENGL"
+
     private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
     private var renderTarget: BackendRenderTarget? = null
     private var surface: Surface? = null
     private var surfaceWidth = 0
     private var surfaceHeight = 0
     private var currentSwapInterval = 0
+
+    private fun ensureCurrent(): Boolean {
+        if (wglGetCurrentContext() == hglrc && wglGetCurrentDC() == hdc) {
+            return true
+        }
+        return wglMakeCurrent(hdc, hglrc) != 0
+    }
 
     override fun render(
         width: Int,
@@ -392,7 +605,9 @@ internal class Win32OpenGLRenderer(
     ) {
         val safeW = width.coerceAtLeast(1)
         val safeH = height.coerceAtLeast(1)
-        if (wglMakeCurrent(hdc, hglrc) == 0) return
+        if (!ensureCurrent()) {
+            throw Win32RendererFailureException("wglMakeCurrent failed before OpenGL frame render")
+        }
 
         val desiredInterval = swapInterval.coerceIn(0, 1)
         if (swapIntervalExt != null && currentSwapInterval != desiredInterval) {
@@ -424,7 +639,7 @@ internal class Win32OpenGLRenderer(
             )
             if (newSurface == null) {
                 target.close()
-                return
+                throw Win32RendererFailureException("Failed to create Skia OpenGL surface (${safeW}x${safeH})")
             }
             renderTarget = target
             surface = newSurface
@@ -445,7 +660,9 @@ internal class Win32OpenGLRenderer(
             canvas.restoreToCount(saveCount)
         }
         // Re-ensure our WGL context is current in case draw() composed/disposed a nested window.
-        if (wglMakeCurrent(hdc, hglrc) == 0) return
+        if (!ensureCurrent()) {
+            throw Win32RendererFailureException("wglMakeCurrent failed after OpenGL draw")
+        }
         directContext.flushAndSubmit(currentSurface, syncCpu = onSnapshot != null)
         onSnapshot?.invoke(currentSurface)
         SwapBuffers(hdc)
@@ -454,7 +671,9 @@ internal class Win32OpenGLRenderer(
     override fun dispose() {
         val prevDc = wglGetCurrentDC()
         val prevCtx = wglGetCurrentContext()
-        wglMakeCurrent(hdc, hglrc)
+        if (prevCtx != hglrc || prevDc != hdc) {
+            wglMakeCurrent(hdc, hglrc)
+        }
         surface?.close()
         surface = null
         renderTarget?.close()
@@ -476,11 +695,135 @@ internal class Win32SoftwareRenderer(
     private val transparent: Boolean = false,
 ) : Win32SurfaceRenderer {
     override val isGpuAccelerated: Boolean = false
+    override val apiName: String = "SOFTWARE"
+
     private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
+    private val surfaceProps = SurfaceProps(pixelGeometry = PixelGeometry.UNKNOWN)
+
+    private var memDc: HDC? = null
+    private var dibBitmap: HBITMAP? = null
+    private var prevBitmap: HGDIOBJ? = null
+    private var dibBitsPtr: COpaquePointer? = null
     private var surface: Surface? = null
-    private var bitmap: Bitmap? = null
     private var surfaceWidth = 0
     private var surfaceHeight = 0
+    private var disposed = false
+
+    internal val hasPersistentDibSection: Boolean
+        get() = !disposed && memDc != null && dibBitmap != null && dibBitsPtr != null && surface != null
+
+    internal val currentWidth: Int
+        get() = surfaceWidth
+
+    internal val currentHeight: Int
+        get() = surfaceHeight
+
+    private fun releaseBitmapAndSurface() {
+        // Close Skia raster-direct Surface BEFORE deleting the underlying GDI DIB section pixels.
+        surface?.close()
+        surface = null
+        dibBitsPtr = null
+        val dc = memDc
+        val oldBmp = prevBitmap
+        if (dc != null && oldBmp != null) {
+            SelectObject(dc, oldBmp)
+        }
+        prevBitmap = null
+        val bmp = dibBitmap
+        if (bmp != null) {
+            DeleteObject(bmp)
+        }
+        dibBitmap = null
+        surfaceWidth = 0
+        surfaceHeight = 0
+    }
+
+    private fun ensureSurface(safeW: Int, safeH: Int): Surface? {
+        if (disposed) return null
+        val existing = surface
+        if (existing != null &&
+            memDc != null &&
+            dibBitmap != null &&
+            dibBitsPtr != null &&
+            surfaceWidth == safeW &&
+            surfaceHeight == safeH
+        ) {
+            return existing
+        }
+
+        releaseBitmapAndSurface()
+
+        val windowDc = GetDC(hwnd)
+        val refDc = windowDc ?: GetDC(null) ?: return null
+        val refHwnd = if (windowDc != null) hwnd else null
+        try {
+            val dc = memDc ?: CreateCompatibleDC(refDc) ?: return null
+            memDc = dc
+
+            memScoped {
+                val bmi = alloc<BITMAPINFO>()
+                bmi.bmiHeader.biSize = sizeOf<BITMAPINFOHEADER>().toUInt()
+                bmi.bmiHeader.biWidth = safeW
+                bmi.bmiHeader.biHeight = -safeH // top-down 32bpp BGRA DIB
+                bmi.bmiHeader.biPlanes = 1u
+                bmi.bmiHeader.biBitCount = 32u
+                bmi.bmiHeader.biCompression = BI_RGB.toUInt()
+                bmi.bmiHeader.biSizeImage = (safeW * safeH * 4).toUInt()
+
+                val bitsOut = alloc<COpaquePointerVar>()
+                val hbmp = CreateDIBSection(
+                    dc,
+                    bmi.ptr,
+                    DIB_RGB_COLORS.toUInt(),
+                    bitsOut.ptr,
+                    null,
+                    0u,
+                ) ?: return null
+
+                val bitsPtr = bitsOut.value
+                if (bitsPtr == null) {
+                    DeleteObject(hbmp)
+                    return null
+                }
+
+                val oldObj = SelectObject(dc, hbmp)
+                if (oldObj == null) {
+                    DeleteObject(hbmp)
+                    return null
+                }
+
+                val imageInfo = ImageInfo(
+                    width = safeW,
+                    height = safeH,
+                    colorType = ColorType.BGRA_8888,
+                    alphaType = ColorAlphaType.PREMUL,
+                    colorSpace = ColorSpace.sRGB,
+                )
+                val newSurface = try {
+                    Surface.makeRasterDirect(
+                        imageInfo = imageInfo,
+                        pixelsPtr = bitsPtr.rawValue,
+                        rowBytes = safeW * 4,
+                        surfaceProps = surfaceProps,
+                    )
+                } catch (_: Throwable) {
+                    SelectObject(dc, oldObj)
+                    DeleteObject(hbmp)
+                    return null
+                }
+
+                prevBitmap = oldObj
+                dibBitmap = hbmp
+                dibBitsPtr = bitsPtr
+                surface = newSurface
+                surfaceWidth = safeW
+                surfaceHeight = safeH
+                return newSurface
+            }
+        } finally {
+            ReleaseDC(refHwnd, refDc)
+        }
+    }
 
     override fun render(
         width: Int,
@@ -491,24 +834,9 @@ internal class Win32SoftwareRenderer(
     ) {
         val safeW = width.coerceAtLeast(1)
         val safeH = height.coerceAtLeast(1)
-        val imageInfo = ImageInfo(
-            width = safeW,
-            height = safeH,
-            colorType = ColorType.BGRA_8888,
-            alphaType = ColorAlphaType.PREMUL,
-            colorSpace = ColorSpace.sRGB,
-        )
-        if (surface == null || surfaceWidth != safeW || surfaceHeight != safeH) {
-            surface?.close()
-            bitmap?.close()
-            surface = Surface.makeRaster(imageInfo)
-            bitmap = Bitmap().apply { allocPixels(imageInfo) }
-            surfaceWidth = safeW
-            surfaceHeight = safeH
-        }
+        val currentSurface = ensureSurface(safeW, safeH) ?: return
+        val dc = memDc ?: return
 
-        val currentSurface = surface ?: return
-        val currentBitmap = bitmap ?: return
         val canvas = currentSurface.canvas
         val saveCount = canvas.save()
         try {
@@ -520,43 +848,23 @@ internal class Win32SoftwareRenderer(
         currentSurface.flush()
         onSnapshot?.invoke(currentSurface)
 
-        val rowBytes = safeW * 4
-        if (!currentSurface.readPixels(currentBitmap, 0, 0)) return
-        val pixels = currentBitmap.readPixels(imageInfo, rowBytes, 0, 0) ?: return
-
         val hdc = GetDC(hwnd) ?: return
         try {
-            memScoped {
-                val bmi = alloc<BITMAPINFO>()
-                bmi.bmiHeader.biSize = kotlinx.cinterop.sizeOf<platform.windows.BITMAPINFOHEADER>().toUInt()
-                bmi.bmiHeader.biWidth = safeW
-                bmi.bmiHeader.biHeight = -safeH // top-down DIB
-                bmi.bmiHeader.biPlanes = 1u
-                bmi.bmiHeader.biBitCount = 32u
-                bmi.bmiHeader.biCompression = BI_RGB.toUInt()
-                bmi.bmiHeader.biSizeImage = pixels.size.toUInt()
-
-                pixels.usePinned { pinned ->
-                    StretchDIBits(
-                        hdc,
-                        0, 0, safeW, safeH,
-                        0, 0, safeW, safeH,
-                        pinned.addressOf(0),
-                        bmi.ptr,
-                        DIB_RGB_COLORS.toUInt(),
-                        SRCCOPY.toUInt(),
-                    )
-                }
-            }
+            BitBlt(hdc, 0, 0, safeW, safeH, dc, 0, 0, SRCCOPY)
+            GdiFlush()
         } finally {
             ReleaseDC(hwnd, hdc)
         }
     }
 
     override fun dispose() {
-        surface?.close()
-        surface = null
-        bitmap?.close()
-        bitmap = null
+        if (disposed) return
+        disposed = true
+        releaseBitmapAndSurface()
+        val dc = memDc
+        memDc = null
+        if (dc != null) {
+            DeleteDC(dc)
+        }
     }
 }

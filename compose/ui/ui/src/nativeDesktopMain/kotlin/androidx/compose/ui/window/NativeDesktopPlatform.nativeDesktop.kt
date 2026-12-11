@@ -122,8 +122,14 @@ internal interface NativeTrayBackend {
 }
 
 internal object NativeDesktopRuntimeConfig {
+    private data class ResolvedPlatformConfig(
+        val screenshotPath: String?,
+        val exitAfterFrames: Int,
+    )
+
     private var explicitScreenshotPath: String? = null
     private var explicitExitAfterFrames: Int? = null
+    private var cachedPlatformConfig: ResolvedPlatformConfig? = null
 
     fun configureFromArgs(args: Array<String>) {
         var i = 0
@@ -147,45 +153,72 @@ internal object NativeDesktopRuntimeConfig {
         }
     }
 
-    val screenshotPath: String?
-        get() {
-            explicitScreenshotPath?.let { return it }
-            NativeDesktopPlatform.getEnv("COMPOSE_SCREENSHOT_PATH")
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { return it }
+    internal fun resetForTest() {
+        explicitScreenshotPath = null
+        explicitExitAfterFrames = null
+        cachedPlatformConfig = null
+    }
+
+    private fun resolvePlatformConfig(): ResolvedPlatformConfig {
+        cachedPlatformConfig?.let { return it }
+
+        val envScreenshot = NativeDesktopPlatform.getEnv("COMPOSE_SCREENSHOT_PATH")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val envExitAfter = NativeDesktopPlatform.getEnv("COMPOSE_EXIT_AFTER_FRAMES")
+            ?.trim()
+            ?.toIntOrNull()
+
+        var argScreenshot: String? = null
+        var argExitAfter: Int? = null
+        if (envScreenshot == null || envExitAfter == null) {
             val cmdArgs = NativeDesktopPlatform.getProcessArgs()
-            for (i in cmdArgs.indices) {
+            var i = 0
+            while (i < cmdArgs.size) {
                 val arg = cmdArgs[i]
-                if (arg.startsWith("--screenshot=")) {
-                    return arg.removePrefix("--screenshot=").trim().ifEmpty { null }
+                when {
+                    arg.startsWith("--screenshot=") -> {
+                        if (argScreenshot == null) {
+                            argScreenshot = arg.removePrefix("--screenshot=").trim().ifEmpty { null }
+                        }
+                    }
+                    arg == "--screenshot" && i + 1 < cmdArgs.size -> {
+                        val value = cmdArgs[++i].trim().ifEmpty { null }
+                        if (argScreenshot == null) {
+                            argScreenshot = value
+                        }
+                    }
+                    arg.startsWith("--exit-after-frames=") -> {
+                        if (argExitAfter == null) {
+                            argExitAfter = arg.removePrefix("--exit-after-frames=").trim().toIntOrNull()
+                        }
+                    }
+                    arg == "--exit-after-frames" && i + 1 < cmdArgs.size -> {
+                        val value = cmdArgs[++i].trim().toIntOrNull()
+                        if (argExitAfter == null) {
+                            argExitAfter = value
+                        }
+                    }
                 }
-                if (arg == "--screenshot" && i + 1 < cmdArgs.size) {
-                    return cmdArgs[i + 1].trim().ifEmpty { null }
-                }
+                i++
             }
-            return null
         }
 
+        return ResolvedPlatformConfig(
+            screenshotPath = envScreenshot ?: argScreenshot,
+            exitAfterFrames = envExitAfter ?: argExitAfter ?: 0,
+        ).also { cachedPlatformConfig = it }
+    }
+
+    val screenshotPath: String?
+        get() = explicitScreenshotPath ?: resolvePlatformConfig().screenshotPath
+
     val exitAfterFrames: Int
-        get() {
-            explicitExitAfterFrames?.let { return it }
-            NativeDesktopPlatform.getEnv("COMPOSE_EXIT_AFTER_FRAMES")
-                ?.trim()
-                ?.toIntOrNull()
-                ?.let { return it }
-            val cmdArgs = NativeDesktopPlatform.getProcessArgs()
-            for (i in cmdArgs.indices) {
-                val arg = cmdArgs[i]
-                if (arg.startsWith("--exit-after-frames=")) {
-                    arg.removePrefix("--exit-after-frames=").trim().toIntOrNull()?.let { return it }
-                }
-                if (arg == "--exit-after-frames" && i + 1 < cmdArgs.size) {
-                    cmdArgs[i + 1].trim().toIntOrNull()?.let { return it }
-                }
-            }
-            return 0
-        }
+        get() = explicitExitAfterFrames ?: resolvePlatformConfig().exitAfterFrames
+}
+
+internal fun resetNativeDesktopRuntimeConfigForTest() {
+    NativeDesktopRuntimeConfig.resetForTest()
 }
 
 internal expect object NativeDesktopPlatform {

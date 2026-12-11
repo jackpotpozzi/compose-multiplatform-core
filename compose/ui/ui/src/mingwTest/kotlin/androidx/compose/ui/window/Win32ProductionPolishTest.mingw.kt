@@ -74,9 +74,13 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.win32.MAX_REFRESH_RATE_HZ
+import androidx.compose.ui.window.win32.MIN_REFRESH_RATE_HZ
 import androidx.compose.ui.window.win32.Win32Clock
+import androidx.compose.ui.window.win32.Win32RenderApi
 import androidx.compose.ui.window.win32.Win32Window
 import androidx.compose.ui.window.win32.Win32WindowRegistry
+import androidx.compose.ui.window.win32.queryMonitorRefreshRateHz
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.abs
 import kotlin.test.Test
@@ -100,8 +104,17 @@ import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toLong
 import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.wcstr
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.jetbrains.skia.Bitmap
 import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.Image
@@ -149,11 +162,13 @@ import platform.windows.MK_XBUTTON1
 import platform.windows.MK_XBUTTON2
 import platform.windows.OpenClipboard
 import platform.windows.POINT
+import platform.windows.PostMessageW
 import platform.windows.RECT
 import platform.windows.RegisterClipboardFormatW
 import platform.windows.SIZE_RESTORED
 import platform.windows.SendMessageW
 import platform.windows.SetClipboardData
+import platform.windows.SetEnvironmentVariableW
 import platform.windows.WM_CHAR
 import platform.windows.WM_DPICHANGED
 import platform.windows.WM_DROPFILES
@@ -170,7 +185,9 @@ import platform.windows.WM_LBUTTONUP
 import platform.windows.WM_MBUTTONDOWN
 import platform.windows.WM_MBUTTONUP
 import platform.windows.WM_MOUSEHWHEEL
+import platform.windows.WM_MOUSEMOVE
 import platform.windows.WM_MOUSEWHEEL
+import platform.windows.WM_PAINT
 import platform.windows.WM_RBUTTONDOWN
 import platform.windows.WM_RBUTTONUP
 import platform.windows.WM_SETCURSOR
@@ -1005,7 +1022,7 @@ class Win32ProductionPolishTest {
         """.trimIndent()
         val effect = RuntimeEffect.makeForShader(sksl)
 
-        fun verifyRendererMode(preferSoftware: Boolean, suffix: String) {
+        fun verifyRendererMode(api: Win32RenderApi, suffix: String) {
             val path = "$tmpDir\\compose_win32_fx_$suffix.png"
             remove(path)
             val window = ComposeWindow(
@@ -1016,9 +1033,11 @@ class Win32ProductionPolishTest {
             )
             try {
                 val win32 = window.backend as Win32Window
-                if (preferSoftware) {
-                    win32.forceRendererForTest(preferSoftware = true)
-                    assertFalse(win32.isGpuAccelerated)
+                if (api != Win32RenderApi.AUTO) {
+                    win32.forceRendererForTest(api)
+                    if (api == Win32RenderApi.SOFTWARE) {
+                        assertFalse(win32.isGpuAccelerated)
+                    }
                 }
 
                 window.setContent {
@@ -1136,9 +1155,10 @@ class Win32ProductionPolishTest {
         }
 
         try {
-            // Test default renderer (Hardware WGL GPU on GPU machines) AND explicit Software DIB renderer
-            verifyRendererMode(preferSoftware = false, suffix = "gpu")
-            verifyRendererMode(preferSoftware = true, suffix = "sw")
+            // Test default renderer (D3D12 on GPU machines), explicit OpenGL, AND zero-copy Software DIB
+            verifyRendererMode(api = Win32RenderApi.AUTO, suffix = "d3d12")
+            verifyRendererMode(api = Win32RenderApi.OPENGL, suffix = "gl")
+            verifyRendererMode(api = Win32RenderApi.SOFTWARE, suffix = "sw")
         } finally {
             effect.close()
         }
@@ -1202,5 +1222,223 @@ class Win32ProductionPolishTest {
         assertTrue(sawCustomIconOnWindow, "Expected Window(icon = ...) to install Win32 HICON")
         assertTrue(sawOwnerDisabledWhileDialogVisible, "Expected nested DocumentModal DialogWindow to disable owner")
         assertTrue(sawOwnerReEnabledAfterDialogClosed, "Expected closing DialogWindow to re-enable owner")
+    }
+
+    @Test
+    fun win32MouseMoveCoalescingRespectsDeferFlagAndPreservesButtonTransitions() {
+        val window = ComposeWindow(
+            initialTitle = "MouseCoalesceTest",
+            initialWidthPx = 240,
+            initialHeightPx = 200,
+            undecorated = true,
+        )
+        data class PointerRecord(val type: PointerEventType, val pos: Offset)
+        val records = mutableListOf<PointerRecord>()
+
+        val previousDefer = Win32WindowRegistry.deferMouseMoveCoalescing
+        try {
+            window.setContent {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val pos = ev.changes.firstOrNull()?.position ?: Offset.Zero
+                                    records.add(PointerRecord(ev.type, pos))
+                                }
+                            }
+                        }
+                )
+            }
+            pumpWin32Turn(window, turns = 3)
+            val hwnd = window.hwnd()
+
+            // Prime pointer inside window so Enter event doesn't skew Move assertions
+            SendMessageW(hwnd, WM_MOUSEMOVE.toUInt(), 0uL, packMouseLParam(5, 5))
+            records.clear()
+
+            // 1. Default mode (deferMouseMoveCoalescing = false): coalesce consecutive WM_MOUSEMOVE
+            //    messages for the same HWND & wParam, without dropping button transitions.
+            Win32WindowRegistry.deferMouseMoveCoalescing = false
+            for (step in 1..5) {
+                PostMessageW(hwnd, WM_MOUSEMOVE.toUInt(), 0uL, packMouseLParam(step * 10, step * 10))
+            }
+            PostMessageW(hwnd, WM_LBUTTONDOWN.toUInt(), MK_LBUTTON.toULong(), packMouseLParam(50, 50))
+            for (step in 6..8) {
+                PostMessageW(hwnd, WM_MOUSEMOVE.toUInt(), MK_LBUTTON.toULong(), packMouseLParam(step * 10, step * 10))
+            }
+            PostMessageW(hwnd, WM_LBUTTONUP.toUInt(), 0uL, packMouseLParam(80, 80))
+
+            var coalescedDone = false
+            NativeDesktopPlatform.mainDispatcher.dispatch(
+                EmptyCoroutineContext,
+                Runnable { coalescedDone = true },
+            )
+            NativeDesktopPlatform.runEventLoop { !coalescedDone }
+
+            val movesAndClicks = records.filter {
+                it.type == PointerEventType.Move ||
+                    it.type == PointerEventType.Press ||
+                    it.type == PointerEventType.Release
+            }
+            assertEquals(
+                listOf(
+                    PointerRecord(PointerEventType.Move, Offset(50f, 50f)),
+                    PointerRecord(PointerEventType.Press, Offset(50f, 50f)),
+                    PointerRecord(PointerEventType.Move, Offset(80f, 80f)),
+                    PointerRecord(PointerEventType.Release, Offset(80f, 80f)),
+                ),
+                movesAndClicks,
+                "Expected consecutive WM_MOUSEMOVE messages to coalesce while preserving Press/Release order",
+            )
+
+            // 2. Gated mode (deferMouseMoveCoalescing = true): deliver every queued WM_MOUSEMOVE
+            records.clear()
+            Win32WindowRegistry.deferMouseMoveCoalescing = true
+            for (step in 1..5) {
+                PostMessageW(hwnd, WM_MOUSEMOVE.toUInt(), 0uL, packMouseLParam(step * 12, step * 8))
+            }
+
+            var deferredDone = false
+            NativeDesktopPlatform.mainDispatcher.dispatch(
+                EmptyCoroutineContext,
+                Runnable { deferredDone = true },
+            )
+            NativeDesktopPlatform.runEventLoop { !deferredDone }
+
+            val deferredMoves = records.filter { it.type == PointerEventType.Move }
+            assertEquals(
+                listOf(
+                    PointerRecord(PointerEventType.Move, Offset(12f, 8f)),
+                    PointerRecord(PointerEventType.Move, Offset(24f, 16f)),
+                    PointerRecord(PointerEventType.Move, Offset(36f, 24f)),
+                    PointerRecord(PointerEventType.Move, Offset(48f, 32f)),
+                    PointerRecord(PointerEventType.Move, Offset(60f, 40f)),
+                ),
+                deferredMoves,
+                "Expected all queued WM_MOUSEMOVE messages to be delivered when deferMouseMoveCoalescing == true",
+            )
+        } finally {
+            Win32WindowRegistry.deferMouseMoveCoalescing = previousDefer
+            window.dispose()
+        }
+    }
+
+    @Test
+    fun win32MonitorRefreshRateIsClampedAndResizePaintDeduplicatesToSingleRender() {
+        val window = ComposeWindow(
+            initialTitle = "RefreshRateResizeDedupTest",
+            initialWidthPx = 220,
+            initialHeightPx = 150,
+            undecorated = true,
+        )
+        try {
+            window.setContent {
+                Layout(
+                    modifier = Modifier.drawBehind { drawRect(Color(0xFF1A2538)) },
+                    measurePolicy = { _, c -> layout(c.maxWidth, c.maxHeight) {} },
+                )
+            }
+            val win32 = window.backend as Win32Window
+            val hwnd = window.hwnd()
+
+            val queriedHz = queryMonitorRefreshRateHz(hwnd)
+            assertTrue(
+                queriedHz in MIN_REFRESH_RATE_HZ..MAX_REFRESH_RATE_HZ,
+                "Expected monitor refresh rate in $MIN_REFRESH_RATE_HZ..$MAX_REFRESH_RATE_HZ Hz, got $queriedHz",
+            )
+            assertTrue(
+                win32.refreshRateHz in MIN_REFRESH_RATE_HZ..MAX_REFRESH_RATE_HZ,
+                "Expected window refreshRateHz in $MIN_REFRESH_RATE_HZ..$MAX_REFRESH_RATE_HZ Hz, got ${win32.refreshRateHz}",
+            )
+            assertEquals(1_000_000_000L / win32.refreshRateHz, win32.frameIntervalNanos)
+
+            // Reset render counter and dispatch a full live-resize burst:
+            // WM_ENTERSIZEMOVE -> WM_SIZING -> WM_SIZE -> WM_PAINT -> WM_TIMER -> WM_EXITSIZEMOVE.
+            // Must render at most ONCE (in WM_SIZE) instead of 3-4 redundant renders!
+            win32.renderCountForTest = 0
+            SendMessageW(hwnd, WM_ENTERSIZEMOVE.toUInt(), 0uL, 0L)
+            memScoped {
+                val rect = alloc<RECT>()
+                rect.left = 0; rect.top = 0; rect.right = 340; rect.bottom = 260
+                SendMessageW(hwnd, WM_SIZING.toUInt(), 0uL, rect.ptr.rawValue.toLong())
+            }
+            SendMessageW(
+                hwnd,
+                WM_SIZE.toUInt(),
+                SIZE_RESTORED.toULong(),
+                packMouseLParam(340, 260),
+            )
+            SendMessageW(hwnd, WM_PAINT.toUInt(), 0uL, 0L)
+            SendMessageW(hwnd, WM_TIMER.toUInt(), 1uL, 0L)
+            SendMessageW(hwnd, WM_EXITSIZEMOVE.toUInt(), 0uL, 0L)
+
+            assertEquals(
+                1,
+                win32.renderCountForTest,
+                "Expected resize+paint+timer burst to deduplicate to 1 render, got ${win32.renderCountForTest}",
+            )
+        } finally {
+            window.dispose()
+        }
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    @Test
+    fun win32MainImmediateDispatcherImplementsDelayAndRunsOnEventLoop() {
+        ensureMainDispatcherInjected()
+        val immediate = NativeDesktopPlatform.mainDispatcher.immediate
+        assertTrue(immediate is Delay, "Expected Win32 mainDispatcher.immediate to implement Delay")
+        assertTrue(Dispatchers.Main.immediate is Delay, "Expected Dispatchers.Main.immediate to implement Delay")
+
+        val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+        var delayedRan = false
+        val job = scope.launch {
+            withContext(Dispatchers.Main.immediate) {
+                delay(5L)
+                delayedRan = true
+            }
+        }
+        try {
+            NativeDesktopPlatform.runEventLoop { !delayedRan }
+        } finally {
+            job.cancel()
+            scope.cancel()
+            var cleanupDone = false
+            NativeDesktopPlatform.mainDispatcher.dispatch(
+                EmptyCoroutineContext,
+                Runnable { cleanupDone = true },
+            )
+            NativeDesktopPlatform.runEventLoop { !cleanupDone }
+        }
+        assertTrue(delayedRan, "Expected delay() inside Dispatchers.Main.immediate to resume on Win32 event loop")
+    }
+
+    @Test
+    fun nativeDesktopRuntimeConfigCachesPlatformValuesAndResetsForTest() {
+        val previousExit = NativeDesktopPlatform.getEnv("COMPOSE_EXIT_AFTER_FRAMES")
+        try {
+            memScoped {
+                SetEnvironmentVariableW("COMPOSE_EXIT_AFTER_FRAMES".wcstr.ptr, "7".wcstr.ptr)
+            }
+            resetNativeDesktopRuntimeConfigForTest()
+            assertEquals(7, NativeDesktopRuntimeConfig.exitAfterFrames)
+
+            // Mutating the OS env var after caching must keep returning the cached value until reset
+            memScoped {
+                SetEnvironmentVariableW("COMPOSE_EXIT_AFTER_FRAMES".wcstr.ptr, "12".wcstr.ptr)
+            }
+            assertEquals(7, NativeDesktopRuntimeConfig.exitAfterFrames)
+
+            resetNativeDesktopRuntimeConfigForTest()
+            assertEquals(12, NativeDesktopRuntimeConfig.exitAfterFrames)
+        } finally {
+            memScoped {
+                SetEnvironmentVariableW("COMPOSE_EXIT_AFTER_FRAMES".wcstr.ptr, previousExit?.wcstr?.ptr)
+            }
+            resetNativeDesktopRuntimeConfigForTest()
+        }
     }
 }

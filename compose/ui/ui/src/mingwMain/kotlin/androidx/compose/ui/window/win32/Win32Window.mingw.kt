@@ -85,6 +85,7 @@ import platform.windows.CreateBitmap
 import platform.windows.CreateDIBSection
 import platform.windows.CreateIconIndirect
 import platform.windows.CreateWindowExW
+import platform.windows.DEVMODEW
 import platform.windows.DIB_RGB_COLORS
 import platform.windows.DefWindowProcW
 import platform.windows.DeleteObject
@@ -94,8 +95,10 @@ import platform.windows.DragAcceptFiles
 import platform.windows.DragFinish
 import platform.windows.DragQueryFileW
 import platform.windows.DragQueryPoint
+import platform.windows.ENUM_CURRENT_SETTINGS
 import platform.windows.EnableWindow
 import platform.windows.EndPaint
+import platform.windows.EnumDisplaySettingsW
 import platform.windows.GCS_COMPSTR
 import platform.windows.GCS_CURSORPOS
 import platform.windows.GCS_RESULTSTR
@@ -116,6 +119,7 @@ import platform.windows.HDROP
 import platform.windows.HICON
 import platform.windows.HIMC
 import platform.windows.HMODULE
+import platform.windows.HMONITOR
 import platform.windows.HTCAPTION
 import platform.windows.HTCLIENT
 import platform.windows.HWND
@@ -149,6 +153,7 @@ import platform.windows.MK_RBUTTON
 import platform.windows.MK_XBUTTON1
 import platform.windows.MK_XBUTTON2
 import platform.windows.MONITORINFO
+import platform.windows.MONITORINFOEXW
 import platform.windows.MONITOR_DEFAULTTONEAREST
 import platform.windows.MessageBoxW
 import platform.windows.MonitorFromWindow
@@ -188,10 +193,12 @@ import platform.windows.TME_LEAVE
 import platform.windows.TRACKMOUSEEVENT
 import platform.windows.TrackMouseEvent
 import platform.windows.UINT
+import platform.windows.ValidateRect
 import platform.windows.WCHARVar
 import platform.windows.WHEEL_DELTA
 import platform.windows.WM_CHAR
 import platform.windows.WM_CLOSE
+import platform.windows.WM_DISPLAYCHANGE
 import platform.windows.WM_DPICHANGED
 import platform.windows.WM_DROPFILES
 import platform.windows.WM_ENTERSIZEMOVE
@@ -247,6 +254,9 @@ import platform.windows.XBUTTON2
 private const val RESIZE_TIMER_ID: ULong = 1uL
 private const val UNICODE_NOCHAR: UInt = 0xFFFFu
 private const val DWMWA_USE_IMMERSIVE_DARK_MODE: UInt = 20u
+internal const val DEFAULT_REFRESH_RATE_HZ: Int = 60
+internal const val MIN_REFRESH_RATE_HZ: Int = 30
+internal const val MAX_REFRESH_RATE_HZ: Int = 240
 
 private typealias SetProcessDpiAwarenessContextFn = CPointer<CFunction<(Long) -> Int>>
 private typealias GetDpiForWindowFn = CPointer<CFunction<(HWND?) -> UInt>>
@@ -258,6 +268,7 @@ private typealias ImmGetCompositionStringWFn = CPointer<CFunction<(HIMC?, UInt, 
 private typealias ImmSetCompositionWindowFn = CPointer<CFunction<(HIMC?, CPointer<COMPOSITIONFORM>?) -> Int>>
 private typealias ImmSetCandidateWindowFn = CPointer<CFunction<(HIMC?, CPointer<CANDIDATEFORM>?) -> Int>>
 private typealias ImmNotifyIMEFn = CPointer<CFunction<(HIMC?, UInt, UInt, UInt) -> Int>>
+private typealias TimePeriodFn = CPointer<CFunction<(UInt) -> UInt>>
 
 internal object Win32DynamicApis {
     private var initialized = false
@@ -270,6 +281,8 @@ internal object Win32DynamicApis {
     var immSetCompositionWindow: ImmSetCompositionWindowFn? = null
     var immSetCandidateWindow: ImmSetCandidateWindowFn? = null
     var immNotifyIME: ImmNotifyIMEFn? = null
+    var timeBeginPeriod: TimePeriodFn? = null
+    var timeEndPeriod: TimePeriodFn? = null
 
     fun ensureInitialized() {
         if (initialized) return
@@ -309,6 +322,14 @@ internal object Win32DynamicApis {
                 immNotifyIME = GetProcAddress(imm32, "ImmNotifyIME".cstr.ptr)
                     ?.reinterpret<CFunction<(HIMC?, UInt, UInt, UInt) -> Int>>()
             }
+
+            val winmm: HMODULE? = LoadLibraryW("winmm.dll".wcstr.ptr)
+            if (winmm != null) {
+                timeBeginPeriod = GetProcAddress(winmm, "timeBeginPeriod".cstr.ptr)
+                    ?.reinterpret<CFunction<(UInt) -> UInt>>()
+                timeEndPeriod = GetProcAddress(winmm, "timeEndPeriod".cstr.ptr)
+                    ?.reinterpret<CFunction<(UInt) -> UInt>>()
+            }
         }
     }
 
@@ -340,9 +361,64 @@ internal object Win32DynamicApis {
     }
 }
 
+internal fun queryMonitorRefreshRateHz(hwnd: HWND): Int = memScoped {
+    val monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST.toUInt())
+    if (monitor != null) {
+        val mi = alloc<MONITORINFOEXW>()
+        mi.cbSize = sizeOf<MONITORINFOEXW>().toUInt()
+        if (GetMonitorInfoW(monitor, mi.ptr.reinterpret()) != 0) {
+            val dm = alloc<DEVMODEW>()
+            dm.dmSize = sizeOf<DEVMODEW>().toUShort()
+            if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, dm.ptr) != 0) {
+                val freq = dm.dmDisplayFrequency.toInt()
+                if (freq > 1) {
+                    return freq.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+                }
+            }
+        }
+    }
+    val dm = alloc<DEVMODEW>()
+    dm.dmSize = sizeOf<DEVMODEW>().toUShort()
+    if (EnumDisplaySettingsW(null, ENUM_CURRENT_SETTINGS, dm.ptr) != 0) {
+        val freq = dm.dmDisplayFrequency.toInt()
+        if (freq > 1) {
+            return freq.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+        }
+    }
+    DEFAULT_REFRESH_RATE_HZ
+}
+
+private object Win32CursorCache {
+    private val cache = mutableMapOf<NativeDesktopCursorType, HCURSOR?>()
+
+    fun get(type: NativeDesktopCursorType): HCURSOR? {
+        val canonicalType = if (type == NativeDesktopCursorType.Custom) {
+            NativeDesktopCursorType.Default
+        } else {
+            type
+        }
+        return cache.getOrPut(canonicalType) {
+            val resId = when (canonicalType) {
+                NativeDesktopCursorType.Default -> IDC_ARROW
+                NativeDesktopCursorType.Crosshair -> IDC_CROSS
+                NativeDesktopCursorType.Text -> IDC_IBEAM
+                NativeDesktopCursorType.Hand -> IDC_HAND
+                NativeDesktopCursorType.ResizeHorizontal -> IDC_SIZEWE
+                NativeDesktopCursorType.ResizeVertical -> IDC_SIZENS
+                NativeDesktopCursorType.Move -> IDC_SIZEALL
+                NativeDesktopCursorType.Wait -> IDC_WAIT
+                NativeDesktopCursorType.NotAllowed -> IDC_NO
+                NativeDesktopCursorType.Custom -> IDC_ARROW
+            }
+            LoadCursorW(null, resId)
+        }
+    }
+}
+
 internal object Win32WindowRegistry {
     private val windows = mutableMapOf<Long, Win32Window>()
     var onModalLoopTick: (() -> Unit)? = null
+    var deferMouseMoveCoalescing: Boolean = false
 
     fun register(hwnd: HWND, window: Win32Window) {
         windows[hwnd.rawValue.toLong()] = window
@@ -361,22 +437,44 @@ internal object Win32WindowRegistry {
 
     fun allWindows(): List<Win32Window> = windows.values.toList()
 
-    fun hasPendingFrames(): Boolean = windows.values.any { it.needsFrame }
+    fun hasPendingFrames(): Boolean = windows.values.any { it.needsFrame && !it.isDisposed }
 
-    fun renderDirtyWindows(frameTimeNanos: Long) {
+    fun activeRefreshRateHz(): Int {
+        var maxHz = 0
+        for (w in windows.values) {
+            if (!w.isDisposed && w.needsFrame) {
+                if (w.refreshRateHz > maxHz) maxHz = w.refreshRateHz
+            }
+        }
+        if (maxHz > 0) return maxHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+        for (w in windows.values) {
+            if (!w.isDisposed) {
+                if (w.refreshRateHz > maxHz) maxHz = w.refreshRateHz
+            }
+        }
+        return if (maxHz > 0) {
+            maxHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+        } else {
+            DEFAULT_REFRESH_RATE_HZ
+        }
+    }
+
+    fun activeFrameIntervalNanos(): Long =
+        1_000_000_000L / activeRefreshRateHz().coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+
+    fun renderDirtyWindows(frameTimeNanos: Long): Boolean {
         val dirty = windows.values.filter { it.needsFrame && !it.isDisposed }
-        if (dirty.isEmpty()) return
-        val lastIndex = dirty.lastIndex
-        for (i in dirty.indices) {
-            val w = dirty[i]
+        if (dirty.isEmpty()) return false
+        for (w in dirty) {
             if (!w.isDisposed) {
                 w.needsFrame = false
-                // Prevent multi-window VSync stall: swap immediately (interval=0) for all
-                // preceding windows and wait for VSync (interval=1) at most once on the final window.
-                w.nextSwapInterval = if (i == lastIndex && !w.isInSizeMove) 1 else 0
+                // Non-blocking presentation: QPC frame pacing in Win32MainDispatcher paces renders
+                // at the active monitor refresh rate without blocking the UI thread in Present/SwapBuffers.
+                w.nextSwapInterval = 0
                 w.triggerNeedRender(frameTimeNanos)
             }
         }
+        return true
     }
 }
 
@@ -414,10 +512,16 @@ internal class Win32Window(
 
     internal var isDisposed = false
     internal var needsFrame = false
-    internal var nextSwapInterval = 1
+    internal var nextSwapInterval = 0
 
     private val hwnd: HWND
     private var renderer: Win32SurfaceRenderer? = null
+    private var _refreshRateHz: Int = DEFAULT_REFRESH_RATE_HZ
+    private var lastMonitor: HMONITOR? = null
+    private var lastRenderedNanos: Long = 0L
+    private var lastRenderedSizePx: IntSize = IntSize.Zero
+    private var lastRenderedDensity: Float = 0f
+    internal var renderCountForTest: Int = 0
 
     private var _title = initialTitle
     private var _visible = false
@@ -442,7 +546,8 @@ internal class Win32Window(
     private var isPointerInside = false
     private var inSizeMove = false
     private var pendingHighSurrogate: Char = '\u0000'
-    private var currentCursor: HCURSOR? = LoadCursorW(null, IDC_ARROW)
+    private var currentCursorType: NativeDesktopCursorType = NativeDesktopCursorType.Default
+    private var currentCursor: HCURSOR? = Win32CursorCache.get(NativeDesktopCursorType.Default)
     private var customIcon: HICON? = null
 
     private var imeCursorX = 0
@@ -464,6 +569,15 @@ internal class Win32Window(
     internal val isGpuAccelerated: Boolean
         get() = renderer?.isGpuAccelerated == true
 
+    internal val activeRenderer: Win32SurfaceRenderer?
+        get() = renderer
+
+    internal val refreshRateHz: Int
+        get() = _refreshRateHz
+
+    internal val frameIntervalNanos: Long
+        get() = 1_000_000_000L / _refreshRateHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+
     internal val currentCursorHandle: HCURSOR?
         get() = currentCursor
 
@@ -471,9 +585,19 @@ internal class Win32Window(
         get() = customIcon != null
 
     internal fun forceRendererForTest(preferSoftware: Boolean) {
+        forceRendererForTest(if (preferSoftware) Win32RenderApi.SOFTWARE else Win32RenderApi.AUTO)
+    }
+
+    internal fun forceRendererForTest(api: Win32RenderApi) {
         if (isDisposed) return
         renderer?.dispose()
-        renderer = createWin32SurfaceRenderer(hwnd, preferSoftware, transparent)
+        renderer = createWin32SurfaceRenderer(
+            hwnd = hwnd,
+            initialWidth = _contentSizePx.width,
+            initialHeight = _contentSizePx.height,
+            renderApi = api,
+            transparent = transparent,
+        )
     }
 
     init {
@@ -486,7 +610,7 @@ internal class Win32Window(
                 wc.style = (CS_HREDRAW or CS_VREDRAW or CS_OWNDC).toUInt()
                 wc.lpfnWndProc = staticCFunction(::win32WndProc)
                 wc.hInstance = hInstance
-                wc.hCursor = LoadCursorW(null, IDC_ARROW)
+                wc.hCursor = Win32CursorCache.get(NativeDesktopCursorType.Default)
                 wc.lpszClassName = WIN32_WINDOW_CLASS_NAME.wcstr.ptr
                 RegisterClassExW(wc.ptr)
                 win32WindowClassRegistered = true
@@ -524,10 +648,16 @@ internal class Win32Window(
         DragAcceptFiles(hwnd, 1)
         _density = Win32DynamicApis.windowDensity(hwnd)
         refreshGeometryFromHwnd()
+        refreshMonitorInfo(force = true)
 
-        val preferSoftware = NativeDesktopPlatform.getEnv("COMPOSE_RENDER_API")
-            ?.equals("SOFTWARE", ignoreCase = true) == true
-        renderer = createWin32SurfaceRenderer(hwnd, preferSoftware, transparent)
+        val requestedApi = parseWin32RenderApi(NativeDesktopPlatform.getEnv("COMPOSE_RENDER_API"))
+        renderer = createWin32SurfaceRenderer(
+            hwnd = hwnd,
+            initialWidth = _contentSizePx.width,
+            initialHeight = _contentSizePx.height,
+            renderApi = requestedApi,
+            transparent = transparent,
+        )
     }
 
     override val nativeHandle: Long
@@ -870,21 +1000,22 @@ internal class Win32Window(
 
     override fun setPointerIcon(pointerIcon: PointerIcon) {
         val cursorType = (pointerIcon as? NativeDesktopCursor)?.type ?: NativeDesktopCursorType.Default
-        val resId = when (cursorType) {
-            NativeDesktopCursorType.Default -> IDC_ARROW
-            NativeDesktopCursorType.Crosshair -> IDC_CROSS
-            NativeDesktopCursorType.Text -> IDC_IBEAM
-            NativeDesktopCursorType.Hand -> IDC_HAND
-            NativeDesktopCursorType.ResizeHorizontal -> IDC_SIZEWE
-            NativeDesktopCursorType.ResizeVertical -> IDC_SIZENS
-            NativeDesktopCursorType.Move -> IDC_SIZEALL
-            NativeDesktopCursorType.Wait -> IDC_WAIT
-            NativeDesktopCursorType.NotAllowed -> IDC_NO
-            NativeDesktopCursorType.Custom -> IDC_ARROW
+        val resolvedType = if (cursorType == NativeDesktopCursorType.Custom) {
+            NativeDesktopCursorType.Default
+        } else {
+            cursorType
         }
-        currentCursor = LoadCursorW(null, resId)
-        if (isPointerInside && currentCursor != null) {
-            SetCursor(currentCursor)
+        if (resolvedType == currentCursorType && currentCursor != null) {
+            return
+        }
+        currentCursorType = resolvedType
+        val newCursor = Win32CursorCache.get(resolvedType)
+        if (newCursor == currentCursor) {
+            return
+        }
+        currentCursor = newCursor
+        if (isPointerInside && newCursor != null) {
+            SetCursor(newCursor)
         }
     }
 
@@ -1031,32 +1162,123 @@ internal class Win32Window(
         if (isDisposed) return
         val currentRenderer = renderer ?: return
         val swapInterval = nextSwapInterval
-        nextSwapInterval = 1
+        nextSwapInterval = 0
+        val width = _contentSizePx.width
+        val height = _contentSizePx.height
+        var drawFailure: Throwable? = null
+        val trackedDraw: (Canvas, Int, Int) -> Unit = { canvas, w, h ->
+            try {
+                draw(canvas, w, h)
+            } catch (t: Throwable) {
+                drawFailure = t
+                throw t
+            }
+        }
         try {
             currentRenderer.render(
-                width = _contentSizePx.width,
-                height = _contentSizePx.height,
-                draw = draw,
+                width = width,
+                height = height,
+                draw = trackedDraw,
                 onSnapshot = onSnapshot,
                 swapInterval = swapInterval,
             )
-        } catch (_: Throwable) {
-            // If GPU rendering fails mid-session, automatically fall back to software rendering.
-            if (currentRenderer is Win32OpenGLRenderer) {
+            recordSuccessfulRender()
+        } catch (t: Throwable) {
+            // Propagate user/Compose exceptions untouched; only recover from GPU/renderer failures.
+            drawFailure?.let { throw it }
+            fallbackMidSessionAndRender(
+                failedRenderer = currentRenderer,
+                width = width,
+                height = height,
+                draw = trackedDraw,
+                getDrawFailure = { drawFailure },
+                onSnapshot = onSnapshot,
+                swapInterval = swapInterval,
+                originalFailure = t,
+            )
+        }
+    }
+
+    private fun recordSuccessfulRender() {
+        lastRenderedNanos = Win32Clock.monotonicTimeNanos()
+        lastRenderedSizePx = _contentSizePx
+        lastRenderedDensity = _density
+        renderCountForTest++
+    }
+
+    private fun fallbackMidSessionAndRender(
+        failedRenderer: Win32SurfaceRenderer,
+        width: Int,
+        height: Int,
+        draw: (Canvas, Int, Int) -> Unit,
+        getDrawFailure: () -> Throwable?,
+        onSnapshot: ((Surface) -> Unit)?,
+        swapInterval: Int,
+        originalFailure: Throwable,
+    ) {
+        when (failedRenderer) {
+            is Win32Direct3DRenderer -> {
                 try {
-                    currentRenderer.dispose()
-                } catch (_: Throwable) {}
-                val fallback = Win32SoftwareRenderer(hwnd, transparent)
-                renderer = fallback
-                fallback.render(
-                    width = _contentSizePx.width,
-                    height = _contentSizePx.height,
+                    failedRenderer.dispose()
+                } catch (_: Throwable) {
+                }
+                val glFallback = tryCreateWin32OpenGLRenderer(hwnd, transparent)
+                if (glFallback != null) {
+                    renderer = glFallback
+                    try {
+                        glFallback.render(
+                            width = width,
+                            height = height,
+                            draw = draw,
+                            onSnapshot = onSnapshot,
+                            swapInterval = swapInterval,
+                        )
+                        recordSuccessfulRender()
+                        return
+                    } catch (_: Throwable) {
+                        getDrawFailure()?.let { throw it }
+                        try {
+                            glFallback.dispose()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                val swFallback = Win32SoftwareRenderer(hwnd, transparent)
+                renderer = swFallback
+                swFallback.render(
+                    width = width,
+                    height = height,
                     draw = draw,
                     onSnapshot = onSnapshot,
                     swapInterval = swapInterval,
                 )
+                recordSuccessfulRender()
             }
+            is Win32OpenGLRenderer -> {
+                try {
+                    failedRenderer.dispose()
+                } catch (_: Throwable) {
+                }
+                val swFallback = Win32SoftwareRenderer(hwnd, transparent)
+                renderer = swFallback
+                swFallback.render(
+                    width = width,
+                    height = height,
+                    draw = draw,
+                    onSnapshot = onSnapshot,
+                    swapInterval = swapInterval,
+                )
+                recordSuccessfulRender()
+            }
+            else -> throw originalFailure
         }
+    }
+
+    private fun renderSyncNow(frameTimeNanos: Long = Win32Clock.monotonicTimeNanos()) {
+        if (isDisposed) return
+        nextSwapInterval = 0
+        needsFrame = false
+        callbacks.onNeedRender(frameTimeNanos)
     }
 
     override fun showErrorDialog(title: String, message: String) {
@@ -1110,38 +1332,53 @@ internal class Win32Window(
                     EndPaint(hwnd, ps.ptr)
                 }
                 if (!isDisposed) {
-                    needsFrame = false
-                    callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
+                    val now = Win32Clock.monotonicTimeNanos()
+                    val recentlyRenderedSameConfig = lastRenderedNanos != 0L &&
+                        !needsFrame &&
+                        lastRenderedSizePx == _contentSizePx &&
+                        lastRenderedDensity == _density &&
+                        (now - lastRenderedNanos) < frameIntervalNanos
+                    if (!recentlyRenderedSameConfig) {
+                        renderSyncNow(now)
+                    }
                 }
                 return 0L
             }
             WM_ENTERSIZEMOVE -> {
                 inSizeMove = true
-                SetTimer(hwnd, RESIZE_TIMER_ID, 16u, null)
+                val timerMs = (1000 / _refreshRateHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ))
+                    .coerceIn(4, 16)
+                    .toUInt()
+                SetTimer(hwnd, RESIZE_TIMER_ID, timerMs, null)
                 return 0L
             }
             WM_SIZING -> {
                 inSizeMove = true
-                nextSwapInterval = 0
-                needsFrame = false
-                callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
+                // Defer rendering until the immediately following WM_SIZE delivers final client dimensions.
                 return 1L
             }
             WM_EXITSIZEMOVE -> {
                 inSizeMove = false
                 KillTimer(hwnd, RESIZE_TIMER_ID)
+                val prevSize = _contentSizePx
                 refreshGeometryFromHwnd()
+                refreshMonitorInfo(force = false)
                 callbacks.onMoved(_positionPx.x, _positionPx.y)
-                callbacks.onResized(_contentSizePx.width, _contentSizePx.height, _density)
-                requestFrame()
+                if (_contentSizePx != prevSize || _contentSizePx != lastRenderedSizePx) {
+                    callbacks.onResized(_contentSizePx.width, _contentSizePx.height, _density)
+                    requestFrame()
+                }
                 return 0L
             }
             WM_TIMER -> {
                 if (inSizeMove && wParam == RESIZE_TIMER_ID) {
                     Win32WindowRegistry.onModalLoopTick?.invoke()
-                    nextSwapInterval = 0
-                    needsFrame = false
-                    callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
+                    val now = Win32Clock.monotonicTimeNanos()
+                    if (needsFrame &&
+                        (lastRenderedNanos == 0L || (now - lastRenderedNanos) >= frameIntervalNanos)
+                    ) {
+                        renderSyncNow(now)
+                    }
                     return 0L
                 }
             }
@@ -1162,19 +1399,35 @@ internal class Win32Window(
                     callbacks.onPlacementChanged(newPlacement, newMinimized)
                 }
                 if (width > 0 && height > 0) {
-                    _contentSizePx = IntSize(width, height)
+                    val newSize = IntSize(width, height)
+                    val sizeChanged = _contentSizePx != newSize
+                    _contentSizePx = newSize
                     callbacks.onResized(width, height, _density)
-                    // Synchronous repaint during live resize eliminates flicker/black edges;
-                    // use swapInterval=0 during drag-resize to avoid VSync lag.
-                    nextSwapInterval = if (inSizeMove) 0 else 1
-                    needsFrame = false
-                    callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
+                    val now = Win32Clock.monotonicTimeNanos()
+                    val alreadyRenderedSameConfig = !sizeChanged &&
+                        lastRenderedNanos != 0L &&
+                        lastRenderedSizePx == newSize &&
+                        lastRenderedDensity == _density &&
+                        (now - lastRenderedNanos) < frameIntervalNanos
+                    if (!alreadyRenderedSameConfig) {
+                        // Single non-blocking synchronous render eliminates live-resize flicker
+                        // while ValidateRect suppresses the duplicate trailing WM_PAINT.
+                        renderSyncNow(now)
+                        ValidateRect(hwnd, null)
+                    } else {
+                        needsFrame = false
+                    }
                 }
                 return 0L
             }
             WM_MOVE -> {
                 refreshPositionFromHwnd()
+                refreshMonitorInfo(force = false)
                 callbacks.onMoved(_positionPx.x, _positionPx.y)
+                return 0L
+            }
+            WM_DISPLAYCHANGE -> {
+                refreshMonitorInfo(force = true)
                 return 0L
             }
             WM_DPICHANGED -> {
@@ -1184,6 +1437,7 @@ internal class Win32Window(
                 if (newDpi > 0) {
                     _density = newDpi / 96f
                 }
+                refreshMonitorInfo(force = true)
                 if (lParam != 0L) {
                     val suggested = kotlinx.cinterop.interpretCPointer<RECT>(
                         kotlinx.cinterop.nativeNullPtr + lParam
@@ -1203,9 +1457,17 @@ internal class Win32Window(
                 }
                 refreshGeometryFromHwnd()
                 callbacks.onResized(_contentSizePx.width, _contentSizePx.height, _density)
-                nextSwapInterval = 0
-                needsFrame = false
-                callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
+                val now = Win32Clock.monotonicTimeNanos()
+                val alreadyRenderedForDpi = lastRenderedNanos != 0L &&
+                    lastRenderedSizePx == _contentSizePx &&
+                    lastRenderedDensity == _density &&
+                    (now - lastRenderedNanos) < frameIntervalNanos
+                if (!alreadyRenderedForDpi) {
+                    renderSyncNow(now)
+                    ValidateRect(hwnd, null)
+                } else {
+                    needsFrame = false
+                }
                 return 0L
             }
             WM_GETMINMAXINFO -> {
@@ -1688,6 +1950,15 @@ internal class Win32Window(
         val rect = alloc<RECT>()
         if (GetWindowRect(hwnd, rect.ptr) != 0) {
             _positionPx = IntOffset(rect.left, rect.top)
+        }
+    }
+
+    private fun refreshMonitorInfo(force: Boolean) {
+        if (isDisposed) return
+        val monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST.toUInt())
+        if (force || monitor != lastMonitor) {
+            lastMonitor = monitor
+            _refreshRateHz = queryMonitorRefreshRateHz(hwnd)
         }
     }
 }
