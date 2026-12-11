@@ -51,7 +51,6 @@ import kotlinx.cinterop.cstr
 import kotlinx.cinterop.get
 import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
-import kotlinx.cinterop.nativeNullPtr
 import kotlinx.cinterop.plus
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.ptr
@@ -73,6 +72,7 @@ import org.jetbrains.skia.Surface
 import org.jetbrains.skia.SurfaceColorFormat
 import org.jetbrains.skia.SurfaceOrigin
 import org.jetbrains.skia.SurfaceProps
+import platform.posix.POLLIN
 import platform.posix.RTLD_LAZY
 import platform.posix.RTLD_LOCAL
 import platform.posix.dlopen
@@ -80,6 +80,8 @@ import platform.posix.dlsym
 import platform.posix.malloc
 import platform.posix.memcpy
 import platform.posix.memset
+import platform.posix.poll
+import platform.posix.pollfd
 
 private const val GR_GL_RGBA8: Int = 0x8058
 
@@ -95,12 +97,18 @@ private const val X11_FOCUS_IN = 9
 private const val X11_FOCUS_OUT = 10
 private const val X11_EXPOSE = 12
 private const val X11_CONFIGURE_NOTIFY = 22
+private const val X11_PROPERTY_NOTIFY = 28
 private const val X11_SELECTION_CLEAR = 29
 private const val X11_SELECTION_REQUEST = 30
 private const val X11_SELECTION_NOTIFY = 31
 private const val X11_CLIENT_MESSAGE = 33
 
+// XPropertyEvent state values
+private const val X11_PROPERTY_NEW_VALUE = 0
+private const val X11_PROPERTY_DELETE = 1
+
 // X11 Event masks
+private const val X11_PROPERTY_CHANGE_MASK: Long = 1L shl 22
 private const val X11_EVENT_MASK: Long =
     (1L shl 0) or // KeyPressMask
     (1L shl 1) or // KeyReleaseMask
@@ -111,7 +119,8 @@ private const val X11_EVENT_MASK: Long =
     (1L shl 6) or // PointerMotionMask
     (1L shl 15) or // ExposureMask
     (1L shl 17) or // StructureNotifyMask
-    (1L shl 21) // FocusChangeMask
+    (1L shl 21) or // FocusChangeMask
+    X11_PROPERTY_CHANGE_MASK // PropertyChangeMask (INCR + _NET_WM_STATE)
 
 // X11 modifier masks
 private const val X11_SHIFT_MASK = 1 shl 0
@@ -124,7 +133,9 @@ private const val X11_BUTTON1_MASK = 1 shl 8
 private const val X11_BUTTON2_MASK = 1 shl 9
 private const val X11_BUTTON3_MASK = 1 shl 10
 
-// X11 attribute masks & constants
+// X11 predefined atoms & constants
+private const val XA_ATOM: ULong = 4uL
+private const val XA_CARDINAL: ULong = 6uL
 private const val CW_BACK_PIXEL: ULong = 2uL
 private const val CW_BORDER_PIXEL: ULong = 8uL
 private const val CW_EVENT_MASK: ULong = 2048uL
@@ -132,6 +143,7 @@ private const val CW_COLORMAP: ULong = 8192uL
 private const val INPUT_OUTPUT = 1u
 private const val PROP_MODE_REPLACE = 0
 private const val Z_PIXMAP = 2
+private const val MAX_INCR_BYTES = 64 * 1024 * 1024
 
 // GLX constants
 private const val GLX_X_RENDERABLE = 0x8012
@@ -177,7 +189,11 @@ internal class X11Lib private constructor(
     val xInternAtom: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Int) -> ULong>>,
     val xSetWMProtocols: CPointer<CFunction<(COpaquePointer?, ULong, CPointer<ULongVar>?, Int) -> Int>>,
     val xChangeProperty: CPointer<CFunction<(COpaquePointer?, ULong, ULong, ULong, Int, Int, COpaquePointer?, Int) -> Int>>,
+    val xDeleteProperty: CPointer<CFunction<(COpaquePointer?, ULong, ULong) -> Int>>?,
     val xGetWindowProperty: CPointer<CFunction<(COpaquePointer?, ULong, ULong, Long, Long, Int, ULong, CPointer<ULongVar>?, CPointer<IntVar>?, CPointer<ULongVar>?, CPointer<ULongVar>?, CPointer<CPointerVar<ByteVar>>?) -> Int>>,
+    val xSelectInput: CPointer<CFunction<(COpaquePointer?, ULong, Long) -> Int>>?,
+    val xTranslateCoordinates: CPointer<CFunction<(COpaquePointer?, ULong, ULong, Int, Int, CPointer<IntVar>?, CPointer<IntVar>?, CPointer<ULongVar>?) -> Int>>?,
+    val xMaxRequestSize: CPointer<CFunction<(COpaquePointer?) -> Long>>?,
     val xSendEvent: CPointer<CFunction<(COpaquePointer?, ULong, Int, Long, COpaquePointer?) -> Int>>,
     val xPending: CPointer<CFunction<(COpaquePointer?) -> Int>>,
     val xNextEvent: CPointer<CFunction<(COpaquePointer?, COpaquePointer?) -> Int>>,
@@ -230,7 +246,11 @@ internal class X11Lib private constructor(
                 xInternAtom = sym("XInternAtom")?.reinterpret() ?: return null,
                 xSetWMProtocols = sym("XSetWMProtocols")?.reinterpret() ?: return null,
                 xChangeProperty = sym("XChangeProperty")?.reinterpret() ?: return null,
+                xDeleteProperty = sym("XDeleteProperty")?.reinterpret(),
                 xGetWindowProperty = sym("XGetWindowProperty")?.reinterpret() ?: return null,
+                xSelectInput = sym("XSelectInput")?.reinterpret(),
+                xTranslateCoordinates = sym("XTranslateCoordinates")?.reinterpret(),
+                xMaxRequestSize = sym("XMaxRequestSize")?.reinterpret(),
                 xSendEvent = sym("XSendEvent")?.reinterpret() ?: return null,
                 xPending = sym("XPending")?.reinterpret() ?: return null,
                 xNextEvent = sym("XNextEvent")?.reinterpret() ?: return null,
@@ -282,8 +302,29 @@ internal class GlxLib private constructor(
     }
 }
 
+private data class PropertyReadResult(
+    val actualType: ULong,
+    val actualFormat: Int,
+    val nItems: Int,
+    val bytes: ByteArray,
+)
+
+private class OutgoingIncrTransfer(
+    val requestor: ULong,
+    val property: ULong,
+    val target: ULong,
+    val payload: ByteArray,
+    var offset: Int = 0,
+)
+
+private class PendingXdndDrop(
+    val window: LinuxX11Window,
+    val sourceWindow: ULong,
+    val dropPositionPx: Offset,
+)
+
 internal class LinuxX11Connection private constructor(
-    private val x11: X11Lib,
+    internal val x11: X11Lib,
     private val glx: GlxLib?,
     val display: COpaquePointer,
     val screen: Int,
@@ -293,14 +334,40 @@ internal class LinuxX11Connection private constructor(
 
     override val displayFd: Int = x11.xConnectionNumber(display)
     private val windows = mutableMapOf<ULong, LinuxX11Window>()
+
+    // Dead-key composition via libxkbcommon.so.0 (dynamically loaded)
+    internal val xkbApi: XkbCommonApi? = XkbCommonApi.loadOrNull()
+    private val xkbContext: COpaquePointer? = xkbApi?.xkbContextNew?.invoke(0)
+    internal val xkbCompose: XkbComposeStateHolder? = xkbContext?.let { xkbApi?.createComposeState(it) }
+
+    // Hidden 1x1 unmapped helper window so CLIPBOARD ownership & selection transfers
+    // work reliably even before/after visible ComposeWindows are created or disposed.
+    private val clipboardHelperWindow: ULong
+
+    // Owned clipboard state
     private var clipboardText: String? = null
-    private var clipboardOwnerWindow: ULong = 0uL
+    private var clipboardImagePng: ByteArray? = null
+    private var clipboardFiles: List<String>? = null
+    private var ownsClipboard: Boolean = false
+
+    // Chunked INCR outgoing transfers keyed by (requestorWindow, propertyAtom)
+    private val outgoingIncrTransfers = mutableMapOf<Pair<ULong, ULong>, OutgoingIncrTransfer>()
+    private val incrChunkSize: Int
+
+    // Pending XDND v5 drop transfer awaiting SelectionNotify
+    private var pendingXdndDrop: PendingXdndDrop? = null
 
     val wmProtocolsAtom: ULong = internAtom("WM_PROTOCOLS")
     val wmDeleteWindowAtom: ULong = internAtom("WM_DELETE_WINDOW")
     val netWmNameAtom: ULong = internAtom("_NET_WM_NAME")
+    val netWmIconAtom: ULong = internAtom("_NET_WM_ICON")
     val utf8StringAtom: ULong = internAtom("UTF8_STRING")
     val stringAtom: ULong = internAtom("STRING")
+    val textPlainUtf8Atom: ULong = internAtom("text/plain;charset=utf-8")
+    val textPlainAtom: ULong = internAtom("text/plain")
+    val imagePngAtom: ULong = internAtom("image/png")
+    val textUriListAtom: ULong = internAtom("text/uri-list")
+    val incrAtom: ULong = internAtom("INCR")
     val netWmStateAtom: ULong = internAtom("_NET_WM_STATE")
     val netWmStateFullscreenAtom: ULong = internAtom("_NET_WM_STATE_FULLSCREEN")
     val netWmStateMaxVertAtom: ULong = internAtom("_NET_WM_STATE_MAXIMIZED_VERT")
@@ -312,15 +379,69 @@ internal class LinuxX11Connection private constructor(
     val targetsAtom: ULong = internAtom("TARGETS")
     val composeClipPropAtom: ULong = internAtom("COMPOSE_NATIVE_CLIP")
 
+    // XDND v5 atoms
+    val xdndAwareAtom: ULong = internAtom("XdndAware")
+    val xdndEnterAtom: ULong = internAtom("XdndEnter")
+    val xdndPositionAtom: ULong = internAtom("XdndPosition")
+    val xdndStatusAtom: ULong = internAtom("XdndStatus")
+    val xdndLeaveAtom: ULong = internAtom("XdndLeave")
+    val xdndDropAtom: ULong = internAtom("XdndDrop")
+    val xdndFinishedAtom: ULong = internAtom("XdndFinished")
+    val xdndSelectionAtom: ULong = internAtom("XdndSelection")
+    val xdndTypeListAtom: ULong = internAtom("XdndTypeList")
+    val xdndActionCopyAtom: ULong = internAtom("XdndActionCopy")
+    val composeXdndPropAtom: ULong = internAtom("COMPOSE_NATIVE_XDND")
+
     val detectedDensity: Float = detectDensity()
 
+    internal val clipboardBackend: LinuxClipboardBackend = object : LinuxClipboardBackend {
+        override fun getPlainText(): String? = readClipboardPlainText()
+        override fun setPlainText(text: String?) = writeClipboardRich(text = text, imagePng = null, files = null)
+        override fun hasPlainText(): Boolean = hasClipboardPlainText()
+        override fun getImagePngBytes(): ByteArray? = readClipboardImagePng()
+        override fun setImagePngBytes(bytes: ByteArray?) = writeClipboardRich(text = null, imagePng = bytes, files = null)
+        override fun hasImage(): Boolean = hasClipboardImage()
+        override fun getFiles(): List<String> = readClipboardFiles()
+        override fun setFiles(paths: List<String>?) = writeClipboardRich(text = null, imagePng = null, files = paths)
+        override fun hasFiles(): Boolean = hasClipboardFiles()
+        override fun clear() = writeClipboardRich(text = null, imagePng = null, files = null)
+        override fun setRichContent(text: String?, imagePngBytes: ByteArray?, files: List<String>?) =
+            writeClipboardRich(text = text, imagePng = imagePngBytes, files = files)
+    }
+
     init {
+        val maxReq = x11.xMaxRequestSize?.invoke(display) ?: 65536L
+        incrChunkSize = ((maxReq * 4L) - 1024L).coerceIn(32768L, 262144L).toInt()
+
+        val defaultVisual = x11.xDefaultVisual(display, screen)
+        val defaultDepth = x11.xDefaultDepth(display, screen)
+        clipboardHelperWindow = memScoped {
+            val swa = allocArray<ByteVar>(112)
+            memset(swa, 0, 112uL)
+            writeLong(swa, 72, X11_PROPERTY_CHANGE_MASK)
+            x11.xCreateWindow(
+                display,
+                rootWindow,
+                0,
+                0,
+                1u,
+                1u,
+                0u,
+                defaultDepth,
+                INPUT_OUTPUT,
+                defaultVisual,
+                CW_EVENT_MASK,
+                swa,
+            )
+        }
+        x11.xFlush(display)
+
         dispatcher.registerDisplaySource(this)
-        LinuxClipboardHook.registerBackend(object : LinuxClipboardBackend {
-            override fun getPlainText(): String? = readClipboard()
-            override fun setPlainText(text: String?) = writeClipboard(text)
-            override fun hasPlainText(): Boolean = !readClipboard().isNullOrEmpty()
-        })
+        activateClipboard()
+    }
+
+    internal fun activateClipboard() {
+        LinuxClipboardHook.registerBackend(clipboardBackend)
     }
 
     private fun internAtom(name: String): ULong = memScoped {
@@ -358,6 +479,7 @@ internal class LinuxX11Connection private constructor(
         focusable: Boolean,
         callbacks: NativeWindowCallbacks,
     ): LinuxX11Window {
+        activateClipboard()
         val win = LinuxX11Window(
             conn = this,
             x11 = x11,
@@ -376,61 +498,212 @@ internal class LinuxX11Connection private constructor(
             onWakeUp = { dispatcher.wakeUp() },
         )
         windows[win.xWindow] = win
-        if (clipboardOwnerWindow == 0uL) {
-            clipboardOwnerWindow = win.xWindow
-        }
         return win
     }
 
     internal fun unregisterWindow(xWindow: ULong) {
         windows.remove(xWindow)
-        if (clipboardOwnerWindow == xWindow) {
-            clipboardOwnerWindow = windows.keys.firstOrNull() ?: 0uL
+        if (pendingXdndDrop?.window?.xWindow == xWindow) {
+            pendingXdndDrop = null
         }
     }
 
-    private fun writeClipboard(text: String?) {
+    // ---- Rich X11 Clipboard + INCR Support ----
+
+    private fun writeClipboardRich(text: String?, imagePng: ByteArray?, files: List<String>?) {
+        val cleanImg = imagePng?.takeIf { it.isNotEmpty() }?.copyOf()
+        val cleanFiles = files?.filter { it.isNotEmpty() }?.takeIf { it.isNotEmpty() }
         clipboardText = text
-        val owner = clipboardOwnerWindow
-        if (owner != 0uL) {
-            x11.xSetSelectionOwner(display, clipboardAtom, if (text != null) owner else 0uL, 0uL)
+        clipboardImagePng = cleanImg
+        clipboardFiles = cleanFiles
+        val hasAny = text != null || cleanImg != null || cleanFiles != null
+        ownsClipboard = hasAny
+
+        if (clipboardHelperWindow != 0uL) {
+            x11.xSetSelectionOwner(
+                display,
+                clipboardAtom,
+                if (hasAny) clipboardHelperWindow else 0uL,
+                0uL,
+            )
             x11.xFlush(display)
         }
     }
 
-    private fun readClipboard(): String? {
+    private fun isLocallyOwnedClipboard(): Boolean {
         val owner = x11.xGetSelectionOwner(display, clipboardAtom)
-        if (owner == 0uL) return clipboardText
-        if (owner == clipboardOwnerWindow) return clipboardText
-        val targetWin = clipboardOwnerWindow
-        if (targetWin == 0uL) return clipboardText
+        if (owner == 0uL) return ownsClipboard
+        return owner == clipboardHelperWindow
+    }
 
-        x11.xConvertSelection(display, clipboardAtom, utf8StringAtom, composeClipPropAtom, targetWin, 0uL)
+    private fun queryExternalClipboardTargets(): Set<ULong> {
+        val bytes = readSelectionBytes(clipboardHelperWindow, clipboardAtom, targetsAtom, composeClipPropAtom)
+            ?: return emptySet()
+        // Format-32 ATOM property is returned as an array of 64-bit unsigned longs on LP64.
+        val count = bytes.size / 8
+        if (count <= 0) return emptySet()
+        val atoms = HashSet<ULong>(count)
+        bytes.usePinned { pinned ->
+            val base = pinned.addressOf(0)
+            for (i in 0 until count) {
+                atoms.add(readULong(base, i * 8) and 0xFFFFFFFFuL)
+            }
+        }
+        return atoms
+    }
+
+    private fun hasClipboardPlainText(): Boolean {
+        processPendingEvents()
+        if (isLocallyOwnedClipboard()) return !clipboardText.isNullOrEmpty()
+        val targets = queryExternalClipboardTargets()
+        if (targets.isEmpty()) return !readClipboardPlainText().isNullOrEmpty()
+        return utf8StringAtom in targets ||
+            textPlainUtf8Atom in targets ||
+            textPlainAtom in targets ||
+            stringAtom in targets
+    }
+
+    private fun readClipboardPlainText(): String? {
+        processPendingEvents()
+        if (isLocallyOwnedClipboard()) return clipboardText
+        val candidates = listOf(utf8StringAtom, textPlainUtf8Atom, textPlainAtom, stringAtom)
+        for (target in candidates) {
+            val bytes = readSelectionBytes(clipboardHelperWindow, clipboardAtom, target, composeClipPropAtom)
+            if (bytes != null && bytes.isNotEmpty()) {
+                return bytes.decodeToString()
+            }
+        }
+        return null
+    }
+
+    private fun hasClipboardImage(): Boolean {
+        processPendingEvents()
+        if (isLocallyOwnedClipboard()) return clipboardImagePng?.isNotEmpty() == true
+        val targets = queryExternalClipboardTargets()
+        return imagePngAtom in targets
+    }
+
+    private fun readClipboardImagePng(): ByteArray? {
+        processPendingEvents()
+        if (isLocallyOwnedClipboard()) return clipboardImagePng?.copyOf()
+        return readSelectionBytes(clipboardHelperWindow, clipboardAtom, imagePngAtom, composeClipPropAtom)
+            ?.takeIf { it.isNotEmpty() }
+    }
+
+    private fun hasClipboardFiles(): Boolean {
+        processPendingEvents()
+        if (isLocallyOwnedClipboard()) return !clipboardFiles.isNullOrEmpty()
+        val targets = queryExternalClipboardTargets()
+        return textUriListAtom in targets
+    }
+
+    private fun readClipboardFiles(): List<String> {
+        processPendingEvents()
+        if (isLocallyOwnedClipboard()) return clipboardFiles?.toList() ?: emptyList()
+        val bytes = readSelectionBytes(clipboardHelperWindow, clipboardAtom, textUriListAtom, composeClipPropAtom)
+            ?: return emptyList()
+        return parseUriList(bytes.decodeToString())
+    }
+
+    internal fun readSelectionBytes(
+        requestorWindow: ULong,
+        selection: ULong,
+        target: ULong,
+        property: ULong,
+    ): ByteArray? {
+        if (requestorWindow == 0uL) return null
+        x11.xDeleteProperty?.invoke(display, requestorWindow, property)
+        x11.xConvertSelection(display, selection, target, property, requestorWindow, 0uL)
         x11.xFlush(display)
 
-        // Pump briefly for SelectionNotify (up to ~150ms)
-        val deadline = LinuxClock.monotonicTimeMillis() + 150L
+        val deadline = LinuxClock.monotonicTimeMillis() + 500L
         memScoped {
             val evBuf = allocArray<ByteVar>(192)
             while (LinuxClock.monotonicTimeMillis() < deadline) {
                 while (x11.xPending(display) > 0) {
                     x11.xNextEvent(display, evBuf)
                     val evType = readInt(evBuf, 0)
-                    if (evType == X11_SELECTION_NOTIFY) {
+                    if (evType == X11_SELECTION_NOTIFY &&
+                        readULong(evBuf, 32) == requestorWindow &&
+                        readULong(evBuf, 40) == selection
+                    ) {
                         val prop = readULong(evBuf, 56)
-                        if (prop != 0uL) {
-                            return readWindowStringProperty(targetWin, prop)
-                        }
-                        return clipboardText
+                        if (prop == 0uL) return null
+                        return readPropertyHandlingIncr(requestorWindow, prop)
                     }
                     dispatchEvent(evBuf)
                 }
+                val remaining = (deadline - LinuxClock.monotonicTimeMillis()).coerceIn(1L, 25L).toInt()
+                waitForDisplayReadable(remaining)
             }
         }
-        return clipboardText
+        return null
     }
 
-    private fun readWindowStringProperty(window: ULong, property: ULong): String? = memScoped {
+    internal fun readPropertyHandlingIncr(window: ULong, property: ULong): ByteArray? {
+        val initial = readWindowPropertyBytes(window, property, deleteAfter = true) ?: return null
+        if (initial.actualType != incrAtom) {
+            return initial.bytes
+        }
+
+        // Chunked INCR transfer: the initial delete signaled the sender to write the first chunk.
+        val chunks = mutableListOf<ByteArray>()
+        var totalSize = 0
+        var chunkDeadline = LinuxClock.monotonicTimeMillis() + 2000L
+        memScoped {
+            val evBuf = allocArray<ByteVar>(192)
+            while (LinuxClock.monotonicTimeMillis() < chunkDeadline) {
+                while (x11.xPending(display) > 0) {
+                    x11.xNextEvent(display, evBuf)
+                    val evType = readInt(evBuf, 0)
+                    if (evType == X11_PROPERTY_NOTIFY &&
+                        readULong(evBuf, 32) == window &&
+                        readULong(evBuf, 40) == property &&
+                        readInt(evBuf, 56) == X11_PROPERTY_NEW_VALUE
+                    ) {
+                        val part = readWindowPropertyBytes(window, property, deleteAfter = true)
+                        if (part == null || part.bytes.isEmpty()) {
+                            return concatByteArrays(chunks, totalSize)
+                        }
+                        if (totalSize + part.bytes.size <= MAX_INCR_BYTES) {
+                            chunks.add(part.bytes)
+                            totalSize += part.bytes.size
+                        }
+                        chunkDeadline = LinuxClock.monotonicTimeMillis() + 2000L
+                    } else {
+                        dispatchEvent(evBuf)
+                    }
+                }
+                val remaining = (chunkDeadline - LinuxClock.monotonicTimeMillis()).coerceIn(1L, 25L).toInt()
+                waitForDisplayReadable(remaining)
+            }
+        }
+        return if (totalSize > 0) concatByteArrays(chunks, totalSize) else null
+    }
+
+    private fun waitForDisplayReadable(timeoutMs: Int) = memScoped {
+        val pfd = alloc<pollfd>()
+        pfd.fd = displayFd
+        pfd.events = POLLIN.toShort()
+        pfd.revents = 0
+        poll(pfd.ptr, 1uL, timeoutMs)
+    }
+
+    private fun concatByteArrays(chunks: List<ByteArray>, totalSize: Int): ByteArray {
+        val out = ByteArray(totalSize)
+        var off = 0
+        for (c in chunks) {
+            c.copyInto(out, destinationOffset = off)
+            off += c.size
+        }
+        return out
+    }
+
+    private fun readWindowPropertyBytes(
+        window: ULong,
+        property: ULong,
+        deleteAfter: Boolean,
+    ): PropertyReadResult? = memScoped {
         val actualType = alloc<ULongVar>()
         val actualFormat = alloc<IntVar>()
         val nItems = alloc<ULongVar>()
@@ -441,8 +714,8 @@ internal class LinuxX11Connection private constructor(
             window,
             property,
             0L,
-            65536L,
-            1, // delete after read
+            0x1FFFFFFFL,
+            if (deleteAfter) 1 else 0,
             0uL, // AnyPropertyType
             actualType.ptr,
             actualFormat.ptr,
@@ -451,20 +724,133 @@ internal class LinuxX11Connection private constructor(
             dataPtr.ptr,
         )
         val ptr = dataPtr.value
-        if (status == 0 && ptr != null && nItems.value > 0uL) {
-            try {
-                val len = nItems.value.toInt()
-                val bytes = ByteArray(len)
-                bytes.usePinned { pinned ->
-                    memcpy(pinned.addressOf(0), ptr, len.toULong())
+        if (status != 0) {
+            if (ptr != null) x11.xFree(ptr)
+            return null
+        }
+        try {
+            val count = nItems.value.toInt().coerceAtLeast(0)
+            val fmt = actualFormat.value
+            // On LP64 Linux, Xlib returns format 32 items as 8-byte unsigned longs!
+            val elementBytes = when (fmt) {
+                8 -> 1
+                16 -> 2
+                32 -> 8
+                else -> 0
+            }
+            val byteLen = count * elementBytes
+            val bytes = if (ptr != null && byteLen > 0) {
+                ByteArray(byteLen).also { arr ->
+                    arr.usePinned { pinned ->
+                        memcpy(pinned.addressOf(0), ptr, byteLen.toULong())
+                    }
                 }
-                return bytes.decodeToString()
-            } finally {
-                x11.xFree(ptr)
+            } else {
+                ByteArray(0)
+            }
+            PropertyReadResult(actualType.value, fmt, count, bytes)
+        } finally {
+            if (ptr != null) x11.xFree(ptr)
+        }
+    }
+
+    internal fun readAtomListProperty(window: ULong, property: ULong): List<ULong> {
+        val res = readWindowPropertyBytes(window, property, deleteAfter = false) ?: return emptyList()
+        if (res.actualFormat != 32 || res.nItems <= 0) return emptyList()
+        val atoms = ArrayList<ULong>(res.nItems)
+        res.bytes.usePinned { pinned ->
+            val base = pinned.addressOf(0)
+            for (i in 0 until res.nItems) {
+                atoms.add(readULong(base, i * 8) and 0xFFFFFFFFuL)
             }
         }
-        null
+        return atoms
     }
+
+    // ---- XDND v5 helpers ----
+
+    internal fun beginXdndDrop(
+        window: LinuxX11Window,
+        sourceWindow: ULong,
+        dropPosPx: Offset,
+        timestamp: ULong,
+    ) {
+        pendingXdndDrop = PendingXdndDrop(window, sourceWindow, dropPosPx)
+        x11.xDeleteProperty?.invoke(display, window.xWindow, composeXdndPropAtom)
+        x11.xConvertSelection(
+            display,
+            xdndSelectionAtom,
+            textUriListAtom,
+            composeXdndPropAtom,
+            window.xWindow,
+            timestamp,
+        )
+        x11.xFlush(display)
+    }
+
+    internal fun sendXdndStatus(
+        targetWindow: ULong,
+        sourceWindow: ULong,
+        accept: Boolean,
+    ) = memScoped {
+        val ev = allocArray<ByteVar>(192)
+        memset(ev, 0, 192uL)
+        writeInt(ev, 0, X11_CLIENT_MESSAGE)
+        writeULong(ev, 32, sourceWindow)
+        writeULong(ev, 40, xdndStatusAtom)
+        writeInt(ev, 48, 32)
+        writeLong(ev, 56, targetWindow.toLong())
+        writeLong(ev, 64, if (accept) 1L else 0L)
+        writeLong(ev, 72, 0L)
+        writeLong(ev, 80, 0L)
+        writeLong(ev, 88, if (accept) xdndActionCopyAtom.toLong() else 0L)
+        x11.xSendEvent(display, sourceWindow, 0, 0L, ev)
+        x11.xFlush(display)
+    }
+
+    internal fun sendXdndFinished(
+        targetWindow: ULong,
+        sourceWindow: ULong,
+        accepted: Boolean,
+    ) = memScoped {
+        val ev = allocArray<ByteVar>(192)
+        memset(ev, 0, 192uL)
+        writeInt(ev, 0, X11_CLIENT_MESSAGE)
+        writeULong(ev, 32, sourceWindow)
+        writeULong(ev, 40, xdndFinishedAtom)
+        writeInt(ev, 48, 32)
+        writeLong(ev, 56, targetWindow.toLong())
+        writeLong(ev, 64, if (accepted) 1L else 0L)
+        writeLong(ev, 72, if (accepted) xdndActionCopyAtom.toLong() else 0L)
+        x11.xSendEvent(display, sourceWindow, 0, 0L, ev)
+        x11.xFlush(display)
+    }
+
+    private fun handleXdndSelectionNotify(evBuf: CPointer<ByteVar>) {
+        val requestor = readULong(evBuf, 32)
+        val property = readULong(evBuf, 56)
+        val drop = pendingXdndDrop
+        pendingXdndDrop = null
+        if (drop == null) return
+
+        val files = if (property != 0uL) {
+            val bytes = readPropertyHandlingIncr(requestor, property)
+            if (bytes != null && bytes.isNotEmpty()) {
+                parseUriList(bytes.decodeToString())
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        sendXdndFinished(drop.window.xWindow, drop.sourceWindow, accepted = files.isNotEmpty())
+        if (files.isNotEmpty() && !drop.window.isDisposed) {
+            drop.window.callbacks.onFilesDropped(files, drop.dropPositionPx)
+        }
+    }
+
+    // ---- Event loop integration ----
 
     override fun flushBeforePoll() {
         x11.xFlush(display)
@@ -495,7 +881,8 @@ internal class LinuxX11Connection private constructor(
     private fun dispatchEvent(evBuf: CPointer<ByteVar>) {
         val type = readInt(evBuf, 0)
         // On 64-bit LP64 Linux, `window` is at byte offset 32 for XAnyEvent / XKeyEvent / XButtonEvent /
-        // XMotionEvent / XCrossingEvent / XFocusChangeEvent / XExposeEvent / XConfigureEvent / XClientMessageEvent.
+        // XMotionEvent / XCrossingEvent / XFocusChangeEvent / XExposeEvent / XConfigureEvent /
+        // XPropertyEvent / XClientMessageEvent.
         val targetWin = readULong(evBuf, 32)
 
         when (type) {
@@ -504,13 +891,75 @@ internal class LinuxX11Connection private constructor(
                 return
             }
             X11_SELECTION_CLEAR -> {
-                clipboardText = null
+                val clearedSelection = readULong(evBuf, 40)
+                if (clearedSelection == clipboardAtom || clearedSelection == 0uL) {
+                    ownsClipboard = false
+                    clipboardText = null
+                    clipboardImagePng = null
+                    clipboardFiles = null
+                    LinuxClipboardHook.onExternalClipboardChanged()
+                }
                 return
+            }
+            X11_SELECTION_NOTIFY -> {
+                val selection = readULong(evBuf, 40)
+                if (selection == xdndSelectionAtom) {
+                    handleXdndSelectionNotify(evBuf)
+                }
+                return
+            }
+            X11_PROPERTY_NOTIFY -> {
+                val atom = readULong(evBuf, 40)
+                val state = readInt(evBuf, 56)
+                if (state == X11_PROPERTY_DELETE) {
+                    val key = Pair(targetWin, atom)
+                    val transfer = outgoingIncrTransfers[key]
+                    if (transfer != null) {
+                        advanceOutgoingIncrTransfer(key, transfer)
+                        return
+                    }
+                }
             }
         }
 
         val win = windows[targetWin] ?: return
         win.handleXEvent(type, evBuf)
+    }
+
+    private fun advanceOutgoingIncrTransfer(
+        key: Pair<ULong, ULong>,
+        transfer: OutgoingIncrTransfer,
+    ) {
+        if (transfer.offset < transfer.payload.size) {
+            val len = minOf(incrChunkSize, transfer.payload.size - transfer.offset)
+            transfer.payload.usePinned { pinned ->
+                x11.xChangeProperty(
+                    display,
+                    transfer.requestor,
+                    transfer.property,
+                    transfer.target,
+                    8,
+                    PROP_MODE_REPLACE,
+                    pinned.addressOf(transfer.offset),
+                    len,
+                )
+            }
+            transfer.offset += len
+        } else {
+            // 0-length property signals end of INCR transfer
+            x11.xChangeProperty(
+                display,
+                transfer.requestor,
+                transfer.property,
+                transfer.target,
+                8,
+                PROP_MODE_REPLACE,
+                null,
+                0,
+            )
+            outgoingIncrTransfers.remove(key)
+        }
+        x11.xFlush(display)
     }
 
     private fun handleSelectionRequest(evBuf: CPointer<ByteVar>) = memScoped {
@@ -519,7 +968,8 @@ internal class LinuxX11Connection private constructor(
         val requestor = readULong(evBuf, 40)
         val selection = readULong(evBuf, 48)
         val target = readULong(evBuf, 56)
-        val property = readULong(evBuf, 64)
+        val rawProperty = readULong(evBuf, 64)
+        val property = if (rawProperty != 0uL) rawProperty else target
         val time = readULong(evBuf, 72)
 
         val reply = allocArray<ByteVar>(192)
@@ -528,30 +978,85 @@ internal class LinuxX11Connection private constructor(
         writeULong(reply, 32, requestor)
         writeULong(reply, 40, selection)
         writeULong(reply, 48, target)
+        writeULong(reply, 56, 0uL) // None until fulfilled
         writeULong(reply, 64, time)
 
-        val text = clipboardText
-        if (property != 0uL && text != null) {
-            when (target) {
-                targetsAtom -> {
-                    val atoms = allocArray<ULongVar>(2)
-                    atoms[0] = utf8StringAtom
-                    atoms[1] = stringAtom
-                    x11.xChangeProperty(display, requestor, property, 4uL /* XA_ATOM */, 32, PROP_MODE_REPLACE, atoms, 2)
-                    writeULong(reply, 56, property)
+        if (selection == clipboardAtom && property != 0uL && ownsClipboard) {
+            if (target == targetsAtom) {
+                val offered = mutableListOf<ULong>()
+                offered.add(targetsAtom)
+                if (clipboardText != null) {
+                    offered.add(utf8StringAtom)
+                    offered.add(textPlainUtf8Atom)
+                    offered.add(textPlainAtom)
+                    offered.add(stringAtom)
                 }
-                utf8StringAtom, stringAtom -> {
-                    val bytes = text.encodeToByteArray()
-                    bytes.usePinned { pinned ->
+                if (clipboardImagePng != null && clipboardImagePng!!.isNotEmpty()) {
+                    offered.add(imagePngAtom)
+                }
+                if (!clipboardFiles.isNullOrEmpty()) {
+                    offered.add(textUriListAtom)
+                }
+                val atoms = allocArray<ULongVar>(offered.size)
+                for (i in offered.indices) {
+                    atoms[i] = offered[i]
+                }
+                x11.xChangeProperty(
+                    display,
+                    requestor,
+                    property,
+                    XA_ATOM,
+                    32,
+                    PROP_MODE_REPLACE,
+                    atoms,
+                    offered.size,
+                )
+                writeULong(reply, 56, property)
+            } else {
+                val payload: ByteArray? = when (target) {
+                    utf8StringAtom, textPlainUtf8Atom, textPlainAtom, stringAtom ->
+                        clipboardText?.encodeToByteArray()
+                    imagePngAtom -> clipboardImagePng
+                    textUriListAtom ->
+                        clipboardFiles?.takeIf { it.isNotEmpty() }?.let { formatUriList(it).encodeToByteArray() }
+                    else -> null
+                }
+                if (payload != null) {
+                    if (payload.size <= incrChunkSize) {
+                        payload.usePinned { pinned ->
+                            x11.xChangeProperty(
+                                display,
+                                requestor,
+                                property,
+                                target,
+                                8,
+                                PROP_MODE_REPLACE,
+                                if (payload.isEmpty()) null else pinned.addressOf(0),
+                                payload.size,
+                            )
+                        }
+                    } else {
+                        // Large payload -> initiate ICCCM INCR chunked transfer
+                        if (requestor !in windows && requestor != clipboardHelperWindow) {
+                            x11.xSelectInput?.invoke(display, requestor, X11_PROPERTY_CHANGE_MASK)
+                        }
+                        val sizeVal = alloc<LongVar>()
+                        sizeVal.value = payload.size.toLong()
                         x11.xChangeProperty(
                             display,
                             requestor,
                             property,
-                            target,
-                            8,
+                            incrAtom,
+                            32,
                             PROP_MODE_REPLACE,
-                            if (bytes.isEmpty()) null else pinned.addressOf(0),
-                            bytes.size,
+                            sizeVal.ptr,
+                            1,
+                        )
+                        outgoingIncrTransfers[Pair(requestor, property)] = OutgoingIncrTransfer(
+                            requestor = requestor,
+                            property = property,
+                            target = target,
+                            payload = payload.copyOf(),
                         )
                     }
                     writeULong(reply, 56, property)
@@ -575,7 +1080,7 @@ internal class LinuxX11Connection private constructor(
 }
 
 internal class LinuxX11Window(
-    private val conn: LinuxX11Connection,
+    internal val conn: LinuxX11Connection,
     private val x11: X11Lib,
     private val glx: GlxLib?,
     initialTitle: String,
@@ -588,7 +1093,7 @@ internal class LinuxX11Window(
     resizable: Boolean,
     alwaysOnTop: Boolean,
     focusable: Boolean,
-    private val callbacks: NativeWindowCallbacks,
+    internal val callbacks: NativeWindowCallbacks,
     private val onWakeUp: () -> Unit,
 ) : NativeWindowBackend {
 
@@ -610,6 +1115,15 @@ internal class LinuxX11Window(
     private var surfaceWidth = 0
     private var surfaceHeight = 0
 
+    // Tracked Back/Forward buttons (X11 core event state masks only cover buttons 1..5)
+    private var isBackButtonPressed = false
+    private var isForwardButtonPressed = false
+
+    // XDND v5 session state
+    private var xdndSourceWindow: ULong = 0uL
+    private var xdndAcceptsUriList: Boolean = false
+    private var xdndDropPosPx: Offset = Offset.Zero
+
     private var _title = initialTitle
     private var _visible = false
     private var _resizable = resizable
@@ -619,6 +1133,7 @@ internal class LinuxX11Window(
     private var _focusable = focusable
     private var _darkTitleBar = false
     private var _minimumSizePx: IntSize? = null
+    private var _maximumSizePx: IntSize? = null
     private var _isFocused = true
     private var _placement = WindowPlacement.Floating
     private var _isMinimized = false
@@ -657,7 +1172,7 @@ internal class LinuxX11Window(
                     chosenFbConfig = configs[0]
                     val vi = glx.glXGetVisualFromFBConfig(conn.display, chosenFbConfig)
                     if (vi != null) {
-                        // XVisualInfo on LP64: offset 0 = Visual* (8 bytes), offset 16 = depth (int)
+                        // XVisualInfo on LP64: offset 0 = Visual* (8 bytes), offset 20 = depth (int)
                         val viPtr = vi.reinterpret<ByteVar>()
                         chosenVisual = viPtr.reinterpret<CPointerVar<ByteVar>>()[0]
                         chosenDepth = readInt(viPtr, 20)
@@ -708,6 +1223,20 @@ internal class LinuxX11Window(
             val proto = alloc<ULongVar>()
             proto.value = conn.wmDeleteWindowAtom
             x11.xSetWMProtocols(conn.display, xWindow, proto.ptr, 1)
+
+            // Advertise XDND v5 support on this window
+            val xdndVersion = alloc<ULongVar>()
+            xdndVersion.value = 5uL
+            x11.xChangeProperty(
+                conn.display,
+                xWindow,
+                conn.xdndAwareAtom,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                xdndVersion.ptr,
+                1,
+            )
         }
 
         applyTitle(initialTitle)
@@ -828,7 +1357,12 @@ internal class LinuxX11Window(
             if (!isDisposed) applySizeHints()
         }
 
-    override var maximumSizePx: IntSize? = null
+    override var maximumSizePx: IntSize?
+        get() = _maximumSizePx
+        set(value) {
+            _maximumSizePx = value
+            if (!isDisposed) applySizeHints()
+        }
 
     override val isFocused: Boolean get() = _isFocused
 
@@ -879,14 +1413,35 @@ internal class LinuxX11Window(
         }
 
     override fun setSizePx(width: Int, height: Int) {
-        val safeW = width.coerceAtLeast(1)
-        val safeH = height.coerceAtLeast(1)
-        _contentSizePx = IntSize(safeW, safeH)
+        val clamped = clampSizeToLimits(width, height, _minimumSizePx, _maximumSizePx)
+        _contentSizePx = clamped
         if (!isDisposed) {
-            x11.xResizeWindow(conn.display, xWindow, safeW.toUInt(), safeH.toUInt())
+            x11.xResizeWindow(conn.display, xWindow, clamped.width.toUInt(), clamped.height.toUInt())
             if (!_resizable) applySizeHints()
             x11.xFlush(conn.display)
         }
+    }
+
+    override fun setIcon(argbPixels: IntArray?, width: Int, height: Int) {
+        if (isDisposed) return
+        val packed = packNetWmIconData(argbPixels, width, height)
+        if (packed == null) {
+            x11.xDeleteProperty?.invoke(conn.display, xWindow, conn.netWmIconAtom)
+        } else {
+            packed.usePinned { pinned ->
+                x11.xChangeProperty(
+                    conn.display,
+                    xWindow,
+                    conn.netWmIconAtom,
+                    XA_CARDINAL,
+                    32,
+                    PROP_MODE_REPLACE,
+                    pinned.addressOf(0),
+                    packed.size,
+                )
+            }
+        }
+        x11.xFlush(conn.display)
     }
 
     override fun requestFocus() {
@@ -954,6 +1509,10 @@ internal class LinuxX11Window(
     }
 
     override fun setImeCursorRect(x: Int, y: Int, width: Int, height: Int) = Unit
+
+    override fun endComposition() {
+        conn.xkbCompose?.reset()
+    }
 
     override fun requestFrame() {
         if (isDisposed) return
@@ -1084,8 +1643,6 @@ internal class LinuxX11Window(
         if (xImage != null) {
             val gc = x11.xDefaultGC(conn.display, conn.screen)
             x11.xPutImage(conn.display, xWindow, gc, xImage, 0, 0, 0, 0, width.toUInt(), height.toUInt())
-            // XDestroyImage frees nativeBuf; call destroy_image fn pointer or free manually:
-            // XImage::f.destroy_image is at offset 88 on 64-bit LP64, or simply free(nativeBuf) + xFree(xImage)
             x11.xFree(xImage)
             platform.posix.free(nativeBuf)
             x11.xFlush(conn.display)
@@ -1143,10 +1700,12 @@ internal class LinuxX11Window(
     internal fun handleXEvent(type: Int, evBuf: CPointer<ByteVar>) {
         when (type) {
             X11_CLIENT_MESSAGE -> {
-                val msgType = readULong(evBuf, 40)
-                val data0 = readULong(evBuf, 56)
-                if (msgType == conn.wmProtocolsAtom && data0 == conn.wmDeleteWindowAtom) {
-                    callbacks.onCloseRequested()
+                handleClientMessage(evBuf)
+            }
+            X11_PROPERTY_NOTIFY -> {
+                val atom = readULong(evBuf, 40)
+                if (atom == conn.netWmStateAtom) {
+                    syncPlacementFromNetWmState()
                 }
             }
             X11_EXPOSE -> {
@@ -1173,6 +1732,9 @@ internal class LinuxX11Window(
             }
             X11_FOCUS_OUT -> {
                 _isFocused = false
+                isBackButtonPressed = false
+                isForwardButtonPressed = false
+                conn.xkbCompose?.reset()
                 callbacks.onFocusChanged(false)
             }
             X11_MOTION_NOTIFY -> {
@@ -1212,10 +1774,10 @@ internal class LinuxX11Window(
                 val y = readInt(evBuf, 68).toFloat()
                 val state = readInt(evBuf, 80)
                 val btn = readInt(evBuf, 84)
+                val pressed = type == X11_BUTTON_PRESS
                 val mods = x11StateToModifiers(state)
-                val buttons = x11StateToButtons(state)
 
-                if (type == X11_BUTTON_PRESS && btn in 4..7) {
+                if (pressed && btn in 4..7) {
                     val delta = when (btn) {
                         4 -> Offset(0f, -1f)
                         5 -> Offset(0f, 1f)
@@ -1227,21 +1789,20 @@ internal class LinuxX11Window(
                         eventType = PointerEventType.Scroll,
                         positionPx = Offset(x, y),
                         scrollDelta = delta,
-                        buttons = buttons,
+                        buttons = x11StateToButtons(state),
                         modifiers = mods,
                     )
                     return
                 }
-                val composeButton = when (btn) {
-                    1 -> PointerButton.Primary
-                    2 -> PointerButton.Tertiary
-                    3 -> PointerButton.Secondary
-                    8 -> PointerButton.Back
-                    9 -> PointerButton.Forward
-                    else -> null
-                } ?: return
+                val composeButton = mapX11ButtonToPointerButton(btn) ?: return
+                if (composeButton == PointerButton.Back) {
+                    isBackButtonPressed = pressed
+                } else if (composeButton == PointerButton.Forward) {
+                    isForwardButtonPressed = pressed
+                }
+                val buttons = x11StateToButtons(state, changedButton = composeButton, changedPressed = pressed)
                 callbacks.onPointerEvent(
-                    eventType = if (type == X11_BUTTON_PRESS) PointerEventType.Press else PointerEventType.Release,
+                    eventType = if (pressed) PointerEventType.Press else PointerEventType.Release,
                     positionPx = Offset(x, y),
                     button = composeButton,
                     buttons = buttons,
@@ -1252,28 +1813,166 @@ internal class LinuxX11Window(
                 // XKeyEvent (LP64): 80: state, 84: keycode
                 val state = readInt(evBuf, 80)
                 val mods = x11StateToModifiers(state)
+                val pressed = type == X11_KEY_PRESS
                 memScoped {
-                    val textBuf = allocArray<ByteVar>(16)
+                    val textBuf = allocArray<ByteVar>(32)
                     val keysymVar = alloc<ULongVar>()
-                    val len = x11.xLookupString(evBuf, textBuf, 16, keysymVar.ptr, null)
-                    val composeKey = mapXkbKeysymToComposeKey(keysymVar.value.toUInt())
-                    val codePoint = if (type == X11_KEY_PRESS && len > 0) {
-                        val bytes = ByteArray(len) { idx -> textBuf[idx] }
-                        val str = bytes.decodeToString()
-                        str.firstOrNull()?.code ?: 0
+                    val len = x11.xLookupString(evBuf, textBuf, 32, keysymVar.ptr, null)
+                    val rawKeysym = keysymVar.value.toUInt()
+
+                    if (pressed) {
+                        when (val composeRes = conn.xkbCompose?.feed(rawKeysym) ?: XkbComposeResult.Nothing) {
+                            XkbComposeResult.Composing, XkbComposeResult.Cancelled -> {
+                                callbacks.onKeyEvent(
+                                    createLinuxKeyEvent(
+                                        key = mapXkbKeysymToComposeKey(rawKeysym),
+                                        type = KeyEventType.KeyDown,
+                                        codePoint = 0,
+                                        modifiers = mods,
+                                    )
+                                )
+                                return@memScoped
+                            }
+                            is XkbComposeResult.Composed -> {
+                                val composedKey = mapXkbKeysymToComposeKey(
+                                    if (composeRes.keysym != 0u) composeRes.keysym else rawKeysym
+                                )
+                                if (composeRes.text.isNotEmpty() && !hasSingleUnicodeCodePoint(composeRes.text)) {
+                                    callbacks.onImeCommitText(composeRes.text)
+                                    return@memScoped
+                                }
+                                val cp = if (composeRes.text.isNotEmpty()) {
+                                    firstUnicodeCodePoint(composeRes.text)
+                                } else {
+                                    conn.xkbApi?.xkbKeysymToUtf32?.invoke(composeRes.keysym)?.toInt() ?: 0
+                                }
+                                callbacks.onKeyEvent(
+                                    createLinuxKeyEvent(
+                                        key = composedKey,
+                                        type = KeyEventType.KeyDown,
+                                        codePoint = cp,
+                                        modifiers = mods,
+                                    )
+                                )
+                                return@memScoped
+                            }
+                            XkbComposeResult.Nothing -> Unit
+                        }
+                    }
+
+                    val composeKey = mapXkbKeysymToComposeKey(rawKeysym)
+                    val codePoint = if (pressed) {
+                        val lookupCp = if (len > 0) {
+                            val bytes = ByteArray(len) { idx -> textBuf[idx] }
+                            firstUnicodeCodePoint(bytes.decodeToString())
+                        } else {
+                            0
+                        }
+                        if (lookupCp != 0) {
+                            lookupCp
+                        } else {
+                            conn.xkbApi?.xkbKeysymToUtf32?.invoke(rawKeysym)?.toInt() ?: 0
+                        }
                     } else {
                         0
                     }
                     callbacks.onKeyEvent(
                         createLinuxKeyEvent(
                             key = composeKey,
-                            type = if (type == X11_KEY_PRESS) KeyEventType.KeyDown else KeyEventType.KeyUp,
+                            type = if (pressed) KeyEventType.KeyDown else KeyEventType.KeyUp,
                             codePoint = codePoint,
                             modifiers = mods,
                         )
                     )
                 }
             }
+        }
+    }
+
+    private fun handleClientMessage(evBuf: CPointer<ByteVar>) {
+        // XClientMessageEvent (LP64): 40: message_type, 56: data.l[0], 64: data.l[1], 72: data.l[2], 80: data.l[3], 88: data.l[4]
+        val msgType = readULong(evBuf, 40)
+        val data0 = readULong(evBuf, 56)
+        when (msgType) {
+            conn.wmProtocolsAtom -> {
+                if (data0 == conn.wmDeleteWindowAtom) {
+                    callbacks.onCloseRequested()
+                }
+            }
+            conn.xdndEnterAtom -> {
+                val source = data0
+                val flags = readLong(evBuf, 64)
+                val hasTypeList = (flags and 1L) != 0L
+                val inlineTypes = listOf(
+                    readULong(evBuf, 72),
+                    readULong(evBuf, 80),
+                    readULong(evBuf, 88),
+                )
+                val allTypes = if (hasTypeList && source != 0uL) {
+                    conn.readAtomListProperty(source, conn.xdndTypeListAtom) + inlineTypes
+                } else {
+                    inlineTypes
+                }
+                xdndSourceWindow = source
+                xdndAcceptsUriList = conn.textUriListAtom in allTypes
+            }
+            conn.xdndPositionAtom -> {
+                val source = data0
+                val packedCoords = readLong(evBuf, 72)
+                val xRoot = ((packedCoords ushr 16) and 0xFFFFL).toShort().toInt()
+                val yRoot = (packedCoords and 0xFFFFL).toShort().toInt()
+                xdndDropPosPx = translateRootToWindow(xRoot, yRoot)
+                if (source != 0uL) {
+                    xdndSourceWindow = source
+                    conn.sendXdndStatus(xWindow, source, accept = xdndAcceptsUriList)
+                }
+            }
+            conn.xdndLeaveAtom -> {
+                xdndSourceWindow = 0uL
+                xdndAcceptsUriList = false
+            }
+            conn.xdndDropAtom -> {
+                val source = if (data0 != 0uL) data0 else xdndSourceWindow
+                val timestamp = readULong(evBuf, 72)
+                val accept = xdndAcceptsUriList && source != 0uL
+                xdndSourceWindow = 0uL
+                xdndAcceptsUriList = false
+                if (accept) {
+                    conn.beginXdndDrop(this, source, xdndDropPosPx, timestamp)
+                } else if (source != 0uL) {
+                    conn.sendXdndFinished(xWindow, source, accepted = false)
+                }
+            }
+        }
+    }
+
+    private fun translateRootToWindow(xRoot: Int, yRoot: Int): Offset {
+        val translate = x11.xTranslateCoordinates
+        if (translate != null) {
+            memScoped {
+                val destX = alloc<IntVar>()
+                val destY = alloc<IntVar>()
+                val child = alloc<ULongVar>()
+                if (translate(conn.display, conn.rootWindow, xWindow, xRoot, yRoot, destX.ptr, destY.ptr, child.ptr) != 0) {
+                    return Offset(destX.value.toFloat(), destY.value.toFloat())
+                }
+            }
+        }
+        return Offset((xRoot - _positionPx.x).toFloat(), (yRoot - _positionPx.y).toFloat())
+    }
+
+    private fun syncPlacementFromNetWmState() {
+        val atoms = conn.readAtomListProperty(xWindow, conn.netWmStateAtom)
+        val isFullscreen = conn.netWmStateFullscreenAtom in atoms
+        val isMaximized = conn.netWmStateMaxVertAtom in atoms && conn.netWmStateMaxHorzAtom in atoms
+        val newPlacement = when {
+            isFullscreen -> WindowPlacement.Fullscreen
+            isMaximized -> WindowPlacement.Maximized
+            else -> WindowPlacement.Floating
+        }
+        if (newPlacement != _placement) {
+            _placement = newPlacement
+            callbacks.onPlacementChanged(_placement, _isMinimized)
         }
     }
 
@@ -1318,25 +2017,17 @@ internal class LinuxX11Window(
 
     private fun applySizeHints() {
         val setHints = x11.xSetWMNormalHints ?: return
+        val values = computeX11SizeHints(_resizable, _contentSizePx, _minimumSizePx, _maximumSizePx)
         memScoped {
             // XSizeHints (LP64): offset 0 = flags (Long), 24 = min_width (Int), 28 = min_height (Int),
             // 32 = max_width (Int), 36 = max_height (Int). Total struct size = 80 bytes.
             val hints = allocArray<ByteVar>(80)
             memset(hints, 0, 80uL)
-            var flags = 0L
-            val minSize = _minimumSizePx
-            if (!_resizable) {
-                flags = flags or (1L shl 4) or (1L shl 5) // PMinSize | PMaxSize
-                writeInt(hints, 24, _contentSizePx.width)
-                writeInt(hints, 28, _contentSizePx.height)
-                writeInt(hints, 32, _contentSizePx.width)
-                writeInt(hints, 36, _contentSizePx.height)
-            } else if (minSize != null) {
-                flags = flags or (1L shl 4) // PMinSize
-                writeInt(hints, 24, minSize.width)
-                writeInt(hints, 28, minSize.height)
-            }
-            writeLong(hints, 0, flags)
+            writeLong(hints, 0, values.flags)
+            writeInt(hints, 24, values.minWidth)
+            writeInt(hints, 28, values.minHeight)
+            writeInt(hints, 32, values.maxWidth)
+            writeInt(hints, 36, values.maxHeight)
             setHints(conn.display, xWindow, hints)
             x11.xFlush(conn.display)
         }
@@ -1365,15 +2056,31 @@ internal class LinuxX11Window(
         isNumLockOn = (state and X11_MOD2_MASK) != 0,
     )
 
-    private fun x11StateToButtons(state: Int): PointerButtons = PointerButtons(
-        isPrimaryPressed = (state and X11_BUTTON1_MASK) != 0,
-        isTertiaryPressed = (state and X11_BUTTON2_MASK) != 0,
-        isSecondaryPressed = (state and X11_BUTTON3_MASK) != 0,
-    )
+    private fun x11StateToButtons(
+        state: Int,
+        changedButton: PointerButton? = null,
+        changedPressed: Boolean = false,
+    ): PointerButtons {
+        val primary = if (changedButton == PointerButton.Primary) changedPressed else (state and X11_BUTTON1_MASK) != 0
+        val tertiary = if (changedButton == PointerButton.Tertiary) changedPressed else (state and X11_BUTTON2_MASK) != 0
+        val secondary = if (changedButton == PointerButton.Secondary) changedPressed else (state and X11_BUTTON3_MASK) != 0
+        val back = if (changedButton == PointerButton.Back) changedPressed else isBackButtonPressed
+        val forward = if (changedButton == PointerButton.Forward) changedPressed else isForwardButtonPressed
+        return PointerButtons(
+            isPrimaryPressed = primary,
+            isSecondaryPressed = secondary,
+            isTertiaryPressed = tertiary,
+            isBackPressed = back,
+            isForwardPressed = forward,
+        )
+    }
 }
 
 private fun readInt(base: CPointer<ByteVar>, offset: Int): Int =
     (base + offset)!!.reinterpret<IntVar>().pointed.value
+
+private fun readLong(base: CPointer<ByteVar>, offset: Int): Long =
+    (base + offset)!!.reinterpret<LongVar>().pointed.value
 
 private fun readULong(base: CPointer<ByteVar>, offset: Int): ULong =
     (base + offset)!!.reinterpret<ULongVar>().pointed.value

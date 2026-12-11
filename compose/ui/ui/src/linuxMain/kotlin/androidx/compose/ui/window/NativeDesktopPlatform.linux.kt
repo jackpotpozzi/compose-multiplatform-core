@@ -20,6 +20,7 @@ package androidx.compose.ui.window
 
 import androidx.compose.ui.window.linux.LinuxClock
 import androidx.compose.ui.window.linux.LinuxMainDispatcher
+import androidx.compose.ui.window.linux.LinuxTrayBackend
 import androidx.compose.ui.window.linux.LinuxWaylandConnection
 import androidx.compose.ui.window.linux.LinuxX11Connection
 import kotlinx.cinterop.ByteVar
@@ -41,22 +42,25 @@ internal actual object NativeDesktopPlatform {
     private val dispatcherImpl = LinuxMainDispatcher()
     private var x11Connection: LinuxX11Connection? = null
     private var waylandConnection: LinuxWaylandConnection? = null
-    private var backendInitialized = false
+    private var x11InitAttempted = false
+    private var waylandInitAttempted = false
 
     actual val mainDispatcher: MainCoroutineDispatcher
         get() = dispatcherImpl
 
     actual val defaultDensity: Float
         get() {
-            ensureBackendInitialized()
-            return x11Connection?.detectedDensity
-                ?: getEnv("GDK_SCALE")?.toFloatOrNull()?.takeIf { it > 0.25f }
+            val activeWayland = preferredWaylandConnectionOrNull()
+            if (activeWayland != null) return activeWayland.detectedDensity
+            val activeX11 = preferredX11ConnectionOrNull()
+            if (activeX11 != null) return activeX11.detectedDensity
+            return getEnv("GDK_SCALE")?.toFloatOrNull()?.takeIf { it > 0.25f }
                 ?: getEnv("QT_SCALE_FACTOR")?.toFloatOrNull()?.takeIf { it > 0.25f }
                 ?: 1f
         }
 
     actual val isTraySupported: Boolean
-        get() = false
+        get() = true
 
     actual fun getEnv(name: String): String? = getenv(name)?.toKString()
 
@@ -121,10 +125,23 @@ internal actual object NativeDesktopPlatform {
         dispatcherImpl.wakeUp()
     }
 
-    private fun ensureBackendInitialized() {
-        if (backendInitialized) return
-        backendInitialized = true
+    private fun getOrInitWayland(): LinuxWaylandConnection? {
+        if (!waylandInitAttempted) {
+            waylandInitAttempted = true
+            waylandConnection = LinuxWaylandConnection.tryCreate(dispatcherImpl)
+        }
+        return waylandConnection
+    }
 
+    private fun getOrInitX11(): LinuxX11Connection? {
+        if (!x11InitAttempted) {
+            x11InitAttempted = true
+            x11Connection = LinuxX11Connection.tryCreate(dispatcherImpl)
+        }
+        return x11Connection
+    }
+
+    private fun shouldPreferWayland(): Pair<String?, Boolean> {
         val explicitBackend = getEnv("COMPOSE_LINUX_BACKEND")?.lowercase()?.trim()
         val hasWaylandDisplay = !getEnv("WAYLAND_DISPLAY").isNullOrBlank()
         val preferWayland = when (explicitBackend) {
@@ -132,18 +149,21 @@ internal actual object NativeDesktopPlatform {
             "x11" -> false
             else -> hasWaylandDisplay
         }
+        return explicitBackend to preferWayland
+    }
 
-        if (preferWayland) {
-            waylandConnection = LinuxWaylandConnection.tryCreate(dispatcherImpl)
-            if (waylandConnection == null && explicitBackend != "wayland") {
-                x11Connection = LinuxX11Connection.tryCreate(dispatcherImpl)
-            }
-        } else {
-            x11Connection = LinuxX11Connection.tryCreate(dispatcherImpl)
-            if (x11Connection == null && explicitBackend != "x11" && hasWaylandDisplay) {
-                waylandConnection = LinuxWaylandConnection.tryCreate(dispatcherImpl)
-            }
-        }
+    private fun preferredWaylandConnectionOrNull(): LinuxWaylandConnection? {
+        val (explicit, preferWayland) = shouldPreferWayland()
+        if (!preferWayland) return null
+        val wl = getOrInitWayland()
+        if (wl != null) return wl
+        return if (explicit == "wayland") null else null
+    }
+
+    private fun preferredX11ConnectionOrNull(): LinuxX11Connection? {
+        val (explicit, preferWayland) = shouldPreferWayland()
+        if (preferWayland && explicit == "wayland") return null
+        return getOrInitX11()
     }
 
     actual fun createWindow(
@@ -160,33 +180,68 @@ internal actual object NativeDesktopPlatform {
         isDialog: Boolean,
         callbacks: NativeWindowCallbacks,
     ): NativeWindowBackend {
-        ensureBackendInitialized()
-        waylandConnection?.let { wlConn ->
-            return wlConn.createWindow(
-                title = title,
-                widthPx = widthPx,
-                heightPx = heightPx,
-                undecorated = undecorated,
-                transparent = transparent,
-                resizable = resizable,
-                callbacks = callbacks,
-            )
+        val (explicitBackend, preferWayland) = shouldPreferWayland()
+
+        if (preferWayland) {
+            getOrInitWayland()?.let { wlConn ->
+                return wlConn.createWindow(
+                    title = title,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    undecorated = undecorated,
+                    transparent = transparent,
+                    resizable = resizable,
+                    callbacks = callbacks,
+                )
+            }
+            if (explicitBackend != "wayland") {
+                getOrInitX11()?.let { xConn ->
+                    return xConn.createWindow(
+                        title = title,
+                        widthPx = widthPx,
+                        heightPx = heightPx,
+                        xPx = xPx,
+                        yPx = yPx,
+                        undecorated = undecorated,
+                        transparent = transparent,
+                        resizable = resizable,
+                        alwaysOnTop = alwaysOnTop,
+                        focusable = focusable,
+                        callbacks = callbacks,
+                    )
+                }
+            }
+        } else {
+            getOrInitX11()?.let { xConn ->
+                return xConn.createWindow(
+                    title = title,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    xPx = xPx,
+                    yPx = yPx,
+                    undecorated = undecorated,
+                    transparent = transparent,
+                    resizable = resizable,
+                    alwaysOnTop = alwaysOnTop,
+                    focusable = focusable,
+                    callbacks = callbacks,
+                )
+            }
+            if (explicitBackend != "x11" && !getEnv("WAYLAND_DISPLAY").isNullOrBlank()) {
+                getOrInitWayland()?.let { wlConn ->
+                    return wlConn.createWindow(
+                        title = title,
+                        widthPx = widthPx,
+                        heightPx = heightPx,
+                        undecorated = undecorated,
+                        transparent = transparent,
+                        resizable = resizable,
+                        callbacks = callbacks,
+                    )
+                }
+            }
         }
-        x11Connection?.let { xConn ->
-            return xConn.createWindow(
-                title = title,
-                widthPx = widthPx,
-                heightPx = heightPx,
-                xPx = xPx,
-                yPx = yPx,
-                undecorated = undecorated,
-                transparent = transparent,
-                resizable = resizable,
-                alwaysOnTop = alwaysOnTop,
-                focusable = focusable,
-                callbacks = callbacks,
-            )
-        }
+
         error(
             "Unable to initialize Linux display backend. " +
                 "Ensure WAYLAND_DISPLAY or DISPLAY is set (or set COMPOSE_LINUX_BACKEND=x11|wayland)."
@@ -196,5 +251,9 @@ internal actual object NativeDesktopPlatform {
     actual fun createTray(
         tooltip: String?,
         onAction: () -> Unit,
-    ): NativeTrayBackend? = null
+    ): NativeTrayBackend? = LinuxTrayBackend(
+        initialTooltip = tooltip,
+        onAction = onAction,
+        dispatcher = dispatcherImpl,
+    )
 }

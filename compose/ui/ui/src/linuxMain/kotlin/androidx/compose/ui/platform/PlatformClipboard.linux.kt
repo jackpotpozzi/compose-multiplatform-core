@@ -36,6 +36,17 @@ internal interface LinuxClipboardBackend {
         setImagePngBytes(null)
         setFiles(null)
     }
+
+    fun setRichContent(text: String?, imagePngBytes: ByteArray?, files: List<String>?) {
+        val cleanFiles = files?.filter { it.isNotEmpty() } ?: emptyList()
+        if (text == null && imagePngBytes == null && cleanFiles.isEmpty()) {
+            clear()
+        } else {
+            if (text != null) setPlainText(text)
+            if (imagePngBytes != null) setImagePngBytes(imagePngBytes)
+            if (cleanFiles.isNotEmpty()) setFiles(cleanFiles)
+        }
+    }
 }
 
 internal object LinuxClipboardHook {
@@ -46,6 +57,12 @@ internal object LinuxClipboardHook {
 
     fun registerBackend(backend: LinuxClipboardBackend?) {
         backendRef.value = backend
+    }
+
+    fun onExternalClipboardChanged() {
+        fallbackTextRef.value = null
+        fallbackImagePngRef.value = null
+        fallbackFilesRef.value = emptyList()
     }
 
     fun getPlainText(): String? {
@@ -139,9 +156,7 @@ internal object LinuxClipboardHook {
             if (text == null && copyImg == null && cleanFiles.isEmpty()) {
                 backend.clear()
             } else {
-                if (text != null) backend.setPlainText(text)
-                if (copyImg != null) backend.setImagePngBytes(copyImg)
-                if (cleanFiles.isNotEmpty()) backend.setFiles(cleanFiles)
+                backend.setRichContent(text, copyImg, cleanFiles.takeIf { it.isNotEmpty() })
             }
         }
     }

@@ -28,14 +28,18 @@ import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.COpaquePointer
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
+import kotlinx.cinterop.get
 import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.reinterpret
+import kotlinx.cinterop.toKString
 import platform.posix.RTLD_LAZY
 import platform.posix.RTLD_LOCAL
 import platform.posix.dlopen
 import platform.posix.dlsym
+import platform.posix.getenv
 
 internal fun mapXkbKeysymToComposeKey(keysym: UInt): Key {
     val sym = keysym.toInt()
@@ -221,6 +225,72 @@ internal fun createLinuxKeyEvent(
     )
 )
 
+internal sealed class XkbComposeResult {
+    data object Nothing : XkbComposeResult()
+    data object Composing : XkbComposeResult()
+    data object Cancelled : XkbComposeResult()
+    data class Composed(val keysym: UInt, val text: String) : XkbComposeResult()
+}
+
+internal class XkbComposeStateHolder(
+    private val api: XkbCommonApi,
+    private val table: COpaquePointer,
+    private val state: COpaquePointer,
+) {
+    fun feed(keysym: UInt): XkbComposeResult {
+        val feedFn = api.xkbComposeStateFeed ?: return XkbComposeResult.Nothing
+        val statusFn = api.xkbComposeStateGetStatus ?: return XkbComposeResult.Nothing
+        val resetFn = api.xkbComposeStateReset
+        val feedResult = feedFn(state, keysym)
+        if (feedResult == XkbCommonApi.XKB_COMPOSE_FEED_IGNORED) {
+            return XkbComposeResult.Nothing
+        }
+        return when (statusFn(state)) {
+            XkbCommonApi.XKB_COMPOSE_COMPOSING -> XkbComposeResult.Composing
+            XkbCommonApi.XKB_COMPOSE_CANCELLED -> {
+                resetFn?.invoke(state)
+                XkbComposeResult.Cancelled
+            }
+            XkbCommonApi.XKB_COMPOSE_COMPOSED -> {
+                val composedSym = api.xkbComposeStateGetOneSym?.invoke(state) ?: 0u
+                val text = readComposedUtf8()
+                resetFn?.invoke(state)
+                XkbComposeResult.Composed(composedSym, text)
+            }
+            else -> XkbComposeResult.Nothing
+        }
+    }
+
+    private fun readComposedUtf8(): String {
+        val utf8Fn = api.xkbComposeStateGetUtf8 ?: return ""
+        return memScoped {
+            val buf = allocArray<ByteVar>(64)
+            val len = utf8Fn(state, buf, 64uL)
+            if (len <= 0) {
+                ""
+            } else if (len < 64) {
+                val bytes = ByteArray(len) { idx -> buf[idx] }
+                bytes.decodeToString()
+            } else {
+                val bigSize = len + 1
+                val big = allocArray<ByteVar>(bigSize)
+                val actual = utf8Fn(state, big, bigSize.toULong()).coerceIn(0, len)
+                val bytes = ByteArray(actual) { idx -> big[idx] }
+                bytes.decodeToString()
+            }
+        }
+    }
+
+    fun reset() {
+        api.xkbComposeStateReset?.invoke(state)
+    }
+
+    fun dispose() {
+        api.xkbComposeStateUnref?.invoke(state)
+        api.xkbComposeTableUnref?.invoke(table)
+    }
+}
+
 internal class XkbCommonApi private constructor(
     val xkbContextNew: CPointer<CFunction<(Int) -> COpaquePointer?>>,
     val xkbContextUnref: CPointer<CFunction<(COpaquePointer?) -> Unit>>,
@@ -234,10 +304,26 @@ internal class XkbCommonApi private constructor(
     val xkbStateKeyGetOneSym: CPointer<CFunction<(COpaquePointer?, UInt) -> UInt>>,
     val xkbStateKeyGetUtf32: CPointer<CFunction<(COpaquePointer?, UInt) -> UInt>>,
     val xkbStateModNameIsActive: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Int) -> Int>>,
+    val xkbKeysymToUtf32: CPointer<CFunction<(UInt) -> UInt>>?,
+    val xkbComposeTableNewFromLocale: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Int) -> COpaquePointer?>>?,
+    val xkbComposeTableUnref: CPointer<CFunction<(COpaquePointer?) -> Unit>>?,
+    val xkbComposeStateNew: CPointer<CFunction<(COpaquePointer?, Int) -> COpaquePointer?>>?,
+    val xkbComposeStateUnref: CPointer<CFunction<(COpaquePointer?) -> Unit>>?,
+    val xkbComposeStateFeed: CPointer<CFunction<(COpaquePointer?, UInt) -> Int>>?,
+    val xkbComposeStateReset: CPointer<CFunction<(COpaquePointer?) -> Unit>>?,
+    val xkbComposeStateGetStatus: CPointer<CFunction<(COpaquePointer?) -> Int>>?,
+    val xkbComposeStateGetUtf8: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>?, ULong) -> Int>>?,
+    val xkbComposeStateGetOneSym: CPointer<CFunction<(COpaquePointer?,) -> UInt>>?,
 ) {
     companion object {
         const val XKB_KEYMAP_FORMAT_TEXT_V1 = 1
         const val XKB_STATE_MODS_EFFECTIVE = 1 shl 3
+        const val XKB_COMPOSE_NOTHING = 0
+        const val XKB_COMPOSE_COMPOSING = 1
+        const val XKB_COMPOSE_COMPOSED = 2
+        const val XKB_COMPOSE_CANCELLED = 3
+        const val XKB_COMPOSE_FEED_IGNORED = 0
+        const val XKB_COMPOSE_FEED_ACCEPTED = 1
 
         fun loadOrNull(): XkbCommonApi? {
             val lib = dlopen("libxkbcommon.so.0", RTLD_LAZY or RTLD_LOCAL)
@@ -256,10 +342,58 @@ internal class XkbCommonApi private constructor(
             val stUtf32 = dlsym(lib, "xkb_state_key_get_utf32")?.reinterpret<CFunction<(COpaquePointer?, UInt) -> UInt>>() ?: return null
             val stMod = dlsym(lib, "xkb_state_mod_name_is_active")?.reinterpret<CFunction<(COpaquePointer?, CPointer<ByteVar>?, Int) -> Int>>() ?: return null
             return XkbCommonApi(
-                ctxNew, ctxUnref, kmNames, kmStr, kmUnref, stNew, stUnref,
-                stMask, stKey, stSym, stUtf32, stMod,
+                xkbContextNew = ctxNew,
+                xkbContextUnref = ctxUnref,
+                xkbKeymapNewFromNames = kmNames,
+                xkbKeymapNewFromString = kmStr,
+                xkbKeymapUnref = kmUnref,
+                xkbStateNew = stNew,
+                xkbStateUnref = stUnref,
+                xkbStateUpdateMask = stMask,
+                xkbStateUpdateKey = stKey,
+                xkbStateKeyGetOneSym = stSym,
+                xkbStateKeyGetUtf32 = stUtf32,
+                xkbStateModNameIsActive = stMod,
+                xkbKeysymToUtf32 = dlsym(lib, "xkb_keysym_to_utf32")?.reinterpret(),
+                xkbComposeTableNewFromLocale = dlsym(lib, "xkb_compose_table_new_from_locale")?.reinterpret(),
+                xkbComposeTableUnref = dlsym(lib, "xkb_compose_table_unref")?.reinterpret(),
+                xkbComposeStateNew = dlsym(lib, "xkb_compose_state_new")?.reinterpret(),
+                xkbComposeStateUnref = dlsym(lib, "xkb_compose_state_unref")?.reinterpret(),
+                xkbComposeStateFeed = dlsym(lib, "xkb_compose_state_feed")?.reinterpret(),
+                xkbComposeStateReset = dlsym(lib, "xkb_compose_state_reset")?.reinterpret(),
+                xkbComposeStateGetStatus = dlsym(lib, "xkb_compose_state_get_status")?.reinterpret(),
+                xkbComposeStateGetUtf8 = dlsym(lib, "xkb_compose_state_get_utf8")?.reinterpret(),
+                xkbComposeStateGetOneSym = dlsym(lib, "xkb_compose_state_get_one_sym")?.reinterpret(),
             )
         }
+    }
+
+    fun createComposeState(context: COpaquePointer, preferredLocale: String? = null): XkbComposeStateHolder? {
+        val newTable = xkbComposeTableNewFromLocale ?: return null
+        val newState = xkbComposeStateNew ?: return null
+        val locales = buildList {
+            preferredLocale?.takeIf { it.isNotBlank() }?.let { add(it) }
+            getenv("LC_ALL")?.toKString()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            getenv("LC_CTYPE")?.toKString()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            getenv("LANG")?.toKString()?.takeIf { it.isNotBlank() }?.let { add(it) }
+            add("en_US.UTF-8")
+            add("C.UTF-8")
+            add("C")
+        }.distinct()
+        val table = memScoped {
+            var found: COpaquePointer? = null
+            for (loc in locales) {
+                found = newTable(context, loc.cstr.ptr, 0)
+                if (found != null) break
+            }
+            found
+        } ?: return null
+        val state = newState(table, 0)
+        if (state == null) {
+            xkbComposeTableUnref?.invoke(table)
+            return null
+        }
+        return XkbComposeStateHolder(this, table, state)
     }
 
     fun readModifiers(state: COpaquePointer): PointerKeyboardModifiers = memScoped {
@@ -274,4 +408,22 @@ internal class XkbCommonApi private constructor(
             isNumLockOn = active("Mod2"),
         )
     }
+}
+
+internal fun firstUnicodeCodePoint(text: String): Int {
+    if (text.isEmpty()) return 0
+    val first = text[0]
+    if (first.isHighSurrogate() && text.length >= 2 && text[1].isLowSurrogate()) {
+        val high = first.code - 0xD800
+        val low = text[1].code - 0xDC00
+        return 0x10000 + (high shl 10) + low
+    }
+    return first.code
+}
+
+internal fun hasSingleUnicodeCodePoint(text: String): Boolean {
+    if (text.isEmpty()) return false
+    if (text.length == 1) return !text[0].isSurrogate()
+    if (text.length == 2) return text[0].isHighSurrogate() && text[1].isLowSurrogate()
+    return false
 }
