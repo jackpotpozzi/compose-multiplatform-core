@@ -316,45 +316,51 @@ internal class Win32MainDispatcher : MainCoroutineDispatcher(), Delay {
     fun runLoopUntil(shouldContinue: () -> Boolean) {
         uiThreadId = GetCurrentThreadId()
         ensureWakeupWindow()
-        memScoped {
-            val msg = alloc<MSG>()
-            while (shouldContinue()) {
-                // 1. Drain all currently queued Win32 messages
-                var quitReceived = false
-                while (PeekMessageW(msg.ptr, null, 0u, 0u, PM_REMOVE.toUInt()) != 0) {
-                    if (msg.message == WM_QUIT.toUInt()) {
-                        quitReceived = true
-                        break
+        val previousModalTick = Win32WindowRegistry.onModalLoopTick
+        Win32WindowRegistry.onModalLoopTick = { drainTasks() }
+        try {
+            memScoped {
+                val msg = alloc<MSG>()
+                while (shouldContinue()) {
+                    // 1. Drain all currently queued Win32 messages
+                    var quitReceived = false
+                    while (PeekMessageW(msg.ptr, null, 0u, 0u, PM_REMOVE.toUInt()) != 0) {
+                        if (msg.message == WM_QUIT.toUInt()) {
+                            quitReceived = true
+                            break
+                        }
+                        TranslateMessage(msg.ptr)
+                        DispatchMessageW(msg.ptr)
                     }
-                    TranslateMessage(msg.ptr)
-                    DispatchMessageW(msg.ptr)
-                }
-                if (quitReceived) break
+                    if (quitReceived) break
 
-                // 2. Drain coroutines and timers
-                drainTasks()
-                if (!shouldContinue()) break
+                    // 2. Drain coroutines and timers
+                    drainTasks()
+                    if (!shouldContinue()) break
 
-                // 3. Render invalidated windows
-                Win32WindowRegistry.renderDirtyWindows(Win32Clock.monotonicTimeNanos())
-                if (!shouldContinue()) break
+                    // 3. Render invalidated windows
+                    Win32WindowRegistry.renderDirtyWindows(Win32Clock.monotonicTimeNanos())
+                    if (!shouldContinue()) break
 
-                // 4. Drain any tasks spawned during rendering
-                drainTasks()
-                if (!shouldContinue()) break
+                    // 4. Drain any tasks spawned during rendering
+                    drainTasks()
+                    if (!shouldContinue()) break
 
-                // 5. Block efficiently until next message, wakeup, or timer
-                val timeoutMs = nextWaitTimeoutMillis()
-                if (timeoutMs > 0u) {
-                    MsgWaitForMultipleObjectsEx(
-                        0u,
-                        null,
-                        timeoutMs,
-                        QS_ALLINPUT.toUInt(),
-                        MWMO_INPUTAVAILABLE.toUInt(),
-                    )
+                    // 5. Block efficiently until next message, wakeup, or timer
+                    val timeoutMs = nextWaitTimeoutMillis()
+                    if (timeoutMs > 0u) {
+                        MsgWaitForMultipleObjectsEx(
+                            0u,
+                            null,
+                            timeoutMs,
+                            QS_ALLINPUT.toUInt(),
+                            MWMO_INPUTAVAILABLE.toUInt(),
+                        )
+                    }
                 }
             }
+        } finally {
+            Win32WindowRegistry.onModalLoopTick = previousModalTick
         }
     }
 }

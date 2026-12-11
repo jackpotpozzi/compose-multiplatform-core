@@ -19,12 +19,21 @@ package androidx.compose.ui.window
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionContext
 import androidx.compose.runtime.CompositionLocalContext
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.MonotonicFrameClock
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.isSpecified
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.SkiaCanvasHolder
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
@@ -35,6 +44,7 @@ import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
 import androidx.compose.ui.platform.FrameRecomposer
 import androidx.compose.ui.platform.PlatformContext
+import androidx.compose.ui.platform.PlatformTextInputMethodRequest
 import androidx.compose.ui.platform.TaskDispatchers
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.platform.WindowInfoImpl
@@ -47,6 +57,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.toDpSize
@@ -55,6 +66,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.enableSavedStateHandles
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
@@ -94,6 +106,8 @@ internal fun SingleWindowApplicationScope(
         FrameWindowScope by windowScope {}
 }
 
+internal val LocalComposeWindow = compositionLocalOf<ComposeWindow?> { null }
+
 open class ComposeWindow internal constructor(
     initialTitle: String = "ComposeWindow",
     initialWidthPx: Int = 800,
@@ -113,6 +127,7 @@ open class ComposeWindow internal constructor(
     internal var onStateSyncFromPlatform: ((IntSize, IntOffset, WindowPlacement, Boolean, Float) -> Unit)? = null,
 ) {
     private var isDisposed = false
+    private var isRendering = false
     private var renderedFrameCount = 0
     private var screenshotCaptured = false
     private var pendingScreenshotPath: String? = null
@@ -134,6 +149,28 @@ open class ComposeWindow internal constructor(
             backend.setImeCursorRect(x, y, w, h)
         }
     }
+    private val textInputService2 = NativeDesktopTextInputService2(
+        onFocusedRectChanged = { x, y, w, h ->
+            if (!isDisposed) {
+                backend.setImeCursorRect(x, y, w, h)
+            }
+        },
+        onEndComposition = {
+            if (!isDisposed) {
+                backend.endComposition()
+            }
+        },
+    )
+
+    internal val inputMethodService2: NativeDesktopTextInputService2
+        get() = textInputService2
+
+    internal val legacyTextInputService: NativeDesktopTextInputService
+        get() = textInputService
+
+    private var _minimumSizeDp: DpSize? = null
+    private var _maximumSizeDp: DpSize? = null
+    private var _iconPainter: Painter? = null
 
     private val windowCoroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
         val handler = exceptionHandler
@@ -166,6 +203,9 @@ open class ComposeWindow internal constructor(
             override val clipboard: Clipboard get() = clipboardInstance
             override val uriHandler: UriHandler get() = uriHandlerInstance
             override val textInputService get() = this@ComposeWindow.textInputService
+            override suspend fun startInputMethod(request: PlatformTextInputMethodRequest): Nothing {
+                textInputService2.startInputMethod(request)
+            }
             override val architectureComponentsOwner get() = archComponentsOwner
             override val taskDispatchers: TaskDispatchers = object : TaskDispatchers {
                 override val Default = Dispatchers.Default
@@ -190,11 +230,15 @@ open class ComposeWindow internal constructor(
         override fun onResized(widthPx: Int, heightPx: Int, density: Float) {
             if (isDisposed || widthPx <= 0 || heightPx <= 0) return
             val safeDensity = density.coerceAtLeast(0.5f)
+            val densityChanged = abs(scene.density.density - safeDensity) > 0.0001f
             val newSize = IntSize(widthPx, heightPx)
             scene.density = Density(safeDensity)
             scene.size = newSize
             _windowInfo.containerSize = newSize
             _windowInfo.containerDpSize = newSize.toSize().toDpSize(scene.density)
+            if (densityChanged) {
+                syncMinMaxSizePxForDensity(safeDensity)
+            }
             onStateSyncFromPlatform?.invoke(
                 newSize,
                 backend.positionPx,
@@ -274,17 +318,40 @@ open class ComposeWindow internal constructor(
         override fun onImeCommitText(text: String) {
             if (isDisposed) return
             runCatchingWithHandler {
-                textInputService.commitText(text)
+                if (textInputService2.isActive) {
+                    textInputService2.commitText(text)
+                } else {
+                    textInputService.commitText(text)
+                }
             }
         }
 
         override fun onImePreeditText(text: String, cursorPos: Int) {
             if (isDisposed) return
             runCatchingWithHandler {
-                if (text.isEmpty()) {
-                    textInputService.finishComposingText()
+                if (textInputService2.isActive) {
+                    if (text.isEmpty()) {
+                        textInputService2.cancelComposition()
+                    } else {
+                        textInputService2.setComposingText(text, cursorPos)
+                    }
                 } else {
-                    textInputService.setComposingText(text, cursorPos)
+                    if (text.isEmpty()) {
+                        textInputService.cancelComposition()
+                    } else {
+                        textInputService.setComposingText(text, cursorPos)
+                    }
+                }
+            }
+        }
+
+        override fun onImeCancelComposition() {
+            if (isDisposed) return
+            runCatchingWithHandler {
+                if (textInputService2.isActive) {
+                    textInputService2.cancelComposition()
+                } else {
+                    textInputService.cancelComposition()
                 }
             }
         }
@@ -341,6 +408,9 @@ open class ComposeWindow internal constructor(
         archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
     }
 
+    internal val windowCallbacks: NativeWindowCallbacks
+        get() = callbacks
+
     val nativeHandle: Long
         get() = backend.nativeHandle
 
@@ -351,15 +421,17 @@ open class ComposeWindow internal constructor(
         }
 
     var minimumSize: DpSize?
-        get() = backend.minimumSizePx?.let {
+        get() = _minimumSizeDp ?: backend.minimumSizePx?.let {
             val d = backend.density.coerceAtLeast(0.5f)
             DpSize((it.width / d).dp, (it.height / d).dp)
         }
         set(value) {
             if (isDisposed) return
             if (value == null || !value.isSpecified) {
+                _minimumSizeDp = null
                 backend.minimumSizePx = null
             } else {
+                _minimumSizeDp = value
                 val d = backend.density.coerceAtLeast(0.5f)
                 backend.minimumSizePx = IntSize(
                     (value.width.value * d).roundToInt().coerceAtLeast(1),
@@ -367,6 +439,80 @@ open class ComposeWindow internal constructor(
                 )
             }
         }
+
+    var maximumSize: DpSize?
+        get() = _maximumSizeDp ?: backend.maximumSizePx?.let {
+            val d = backend.density.coerceAtLeast(0.5f)
+            DpSize((it.width / d).dp, (it.height / d).dp)
+        }
+        set(value) {
+            if (isDisposed) return
+            if (value == null || !value.isSpecified) {
+                _maximumSizeDp = null
+                backend.maximumSizePx = null
+            } else {
+                _maximumSizeDp = value
+                val d = backend.density.coerceAtLeast(0.5f)
+                backend.maximumSizePx = IntSize(
+                    (value.width.value * d).roundToInt().coerceAtLeast(1),
+                    (value.height.value * d).roundToInt().coerceAtLeast(1),
+                )
+            }
+        }
+
+    var icon: Painter?
+        get() = _iconPainter
+        set(value) {
+            _iconPainter = value
+            if (isDisposed) return
+            if (value == null) {
+                backend.setIcon(null, 0, 0)
+            } else {
+                val rendered = rasterizePainterToArgb(value)
+                if (rendered != null) {
+                    val (pixels, w, h) = rendered
+                    backend.setIcon(pixels, w, h)
+                }
+            }
+        }
+
+    fun setIcon(argbPixels: IntArray?, width: Int, height: Int) {
+        _iconPainter = null
+        if (!isDisposed) {
+            backend.setIcon(argbPixels, width, height)
+        }
+    }
+
+    fun setIcon(bitmap: ImageBitmap?) {
+        _iconPainter = null
+        if (isDisposed) return
+        if (bitmap == null || bitmap.width <= 0 || bitmap.height <= 0) {
+            backend.setIcon(null, 0, 0)
+            return
+        }
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.readPixels(pixels)
+        backend.setIcon(pixels, bitmap.width, bitmap.height)
+    }
+
+    private fun syncMinMaxSizePxForDensity(density: Float) {
+        _minimumSizeDp?.let { minDp ->
+            if (minDp.isSpecified) {
+                backend.minimumSizePx = IntSize(
+                    (minDp.width.value * density).roundToInt().coerceAtLeast(1),
+                    (minDp.height.value * density).roundToInt().coerceAtLeast(1),
+                )
+            }
+        }
+        _maximumSizeDp?.let { maxDp ->
+            if (maxDp.isSpecified) {
+                backend.maximumSizePx = IntSize(
+                    (maxDp.width.value * density).roundToInt().coerceAtLeast(1),
+                    (maxDp.height.value * density).roundToInt().coerceAtLeast(1),
+                )
+            }
+        }
+    }
 
     val isFocused: Boolean
         get() = if (isDisposed) false else backend.isFocused
@@ -443,7 +589,11 @@ open class ComposeWindow internal constructor(
         content: @Composable () -> Unit,
     ) {
         if (isDisposed) return
-        scene.setContent(parentCompositionContext = parentComposition, content = content)
+        scene.setContent(parentCompositionContext = parentComposition) {
+            CompositionLocalProvider(LocalComposeWindow provides this@ComposeWindow) {
+                content()
+            }
+        }
         backend.requestFrame()
     }
 
@@ -467,6 +617,12 @@ open class ComposeWindow internal constructor(
 
     private fun renderFrame(frameTimeNanos: Long) {
         if (isDisposed) return
+        if (isRendering) {
+            backend.requestFrame()
+            return
+        }
+        isRendering = true
+        try {
         val configuredScreenshot = NativeDesktopRuntimeConfig.screenshotPath
         val exitAfterFrames = NativeDesktopRuntimeConfig.exitAfterFrames
         val nextFrameIndex = renderedFrameCount + 1
@@ -523,6 +679,9 @@ open class ComposeWindow internal constructor(
                 backend.requestFrame()
             }
         }
+        } finally {
+            isRendering = false
+        }
     }
 
     private fun saveSurfaceAsPng(surface: Surface, path: String): Boolean {
@@ -544,6 +703,7 @@ open class ComposeWindow internal constructor(
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 class ComposeDialog internal constructor(
     initialTitle: String = "Untitled",
     initialWidthPx: Int = 400,
@@ -555,6 +715,8 @@ class ComposeDialog internal constructor(
     resizable: Boolean = true,
     alwaysOnTop: Boolean = false,
     focusable: Boolean = true,
+    ownerWindow: ComposeWindow? = null,
+    modalityType: DialogModalityType = DialogModalityType.DocumentModal,
     coroutineContext: CoroutineContext = EmptyCoroutineContext,
     onCloseRequestCallback: () -> Unit = {},
     onPreviewKeyEventCallback: (KeyEvent) -> Boolean = { false },
@@ -577,7 +739,53 @@ class ComposeDialog internal constructor(
     onPreviewKeyEventCallback = onPreviewKeyEventCallback,
     onKeyEventCallback = onKeyEventCallback,
     onStateSyncFromPlatform = onStateSyncFromPlatform,
-)
+) {
+    init {
+        if (modalityType != DialogModalityType.Modeless) {
+            backend.setModalConfig(
+                ownerHandle = ownerWindow?.nativeHandle,
+                applicationModal = modalityType == DialogModalityType.ApplicationModal,
+            )
+        }
+    }
+}
+
+internal fun rasterizePainterToArgb(
+    painter: Painter,
+    defaultSizePx: Int = 64,
+): Triple<IntArray, Int, Int>? {
+    return try {
+        val intrinsic = painter.intrinsicSize
+        val width = if (intrinsic.isSpecified && intrinsic.width.isFinite() && intrinsic.width > 0f) {
+            intrinsic.width.roundToInt().coerceIn(1, 256)
+        } else {
+            defaultSizePx
+        }
+        val height = if (intrinsic.isSpecified && intrinsic.height.isFinite() && intrinsic.height > 0f) {
+            intrinsic.height.roundToInt().coerceIn(1, 256)
+        } else {
+            defaultSizePx
+        }
+        val imageBitmap = ImageBitmap(width, height, ImageBitmapConfig.Argb8888, hasAlpha = true)
+        val canvas = Canvas(imageBitmap)
+        val drawScope = CanvasDrawScope()
+        drawScope.draw(
+            density = Density(1f),
+            layoutDirection = LayoutDirection.Ltr,
+            canvas = canvas,
+            size = Size(width.toFloat(), height.toFloat()),
+        ) {
+            with(painter) {
+                draw(size = this@draw.size)
+            }
+        }
+        val pixels = IntArray(width * height)
+        imageBitmap.readPixels(pixels)
+        Triple(pixels, width, height)
+    } catch (_: Throwable) {
+        null
+    }
+}
 
 internal fun encodeSurfaceAsPngViaReadPixels(surface: Surface): ByteArray? {
     val width = surface.width

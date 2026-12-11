@@ -87,6 +87,8 @@ import platform.windows.WNDCLASSEXW
 import platform.windows.WPARAM
 import platform.windows.wglCreateContext
 import platform.windows.wglDeleteContext
+import platform.windows.wglGetCurrentContext
+import platform.windows.wglGetCurrentDC
 import platform.windows.wglGetProcAddress
 import platform.windows.wglMakeCurrent
 
@@ -128,11 +130,14 @@ private typealias WglCreateContextAttribsArbFn = CPointer<CFunction<(
 private typealias WglSwapIntervalExtFn = CPointer<CFunction<(Int) -> Int>>
 
 internal interface Win32SurfaceRenderer {
+    val isGpuAccelerated: Boolean
+
     fun render(
         width: Int,
         height: Int,
         draw: (Canvas, Int, Int) -> Unit,
         onSnapshot: ((Surface) -> Unit)? = null,
+        swapInterval: Int = 1,
     )
 
     fun dispose()
@@ -164,8 +169,13 @@ private data class WglExtensions(
 )
 
 private var dummyClassRegistered = false
+private var cachedWglExtensions: WglExtensions? = null
 
-private fun queryWglExtensions(): WglExtensions = memScoped {
+private fun queryWglExtensions(): WglExtensions {
+    cachedWglExtensions?.let { return it }
+    val prevDc = wglGetCurrentDC()
+    val prevCtx = wglGetCurrentContext()
+    return memScoped {
     val hInstance = GetModuleHandleW(null)
     val className = "ComposeNativeWglDummy"
     if (!dummyClassRegistered) {
@@ -223,12 +233,13 @@ private fun queryWglExtensions(): WglExtensions = memScoped {
             ?.reinterpret<CFunction<(HDC?, HGLRC?, CPointer<IntVar>?) -> HGLRC?>>()
         val swapFn = wglGetProcAddress("wglSwapIntervalEXT".cstr.ptr)
             ?.reinterpret<CFunction<(Int) -> Int>>()
-        WglExtensions(chooseFn, createFn, swapFn)
+        WglExtensions(chooseFn, createFn, swapFn).also { cachedWglExtensions = it }
     } finally {
-        wglMakeCurrent(null, null)
+        wglMakeCurrent(prevDc, prevCtx)
         if (dummyCtx != null) wglDeleteContext(dummyCtx)
         ReleaseDC(dummyHwnd, dummyDc)
         DestroyWindow(dummyHwnd)
+    }
     }
 }
 
@@ -236,6 +247,8 @@ private fun tryCreateWin32OpenGLRenderer(
     hwnd: HWND,
     transparent: Boolean,
 ): Win32OpenGLRenderer? {
+    val prevDc = wglGetCurrentDC()
+    val prevCtx = wglGetCurrentContext()
     val extensions = queryWglExtensions()
     val hdc = GetDC(hwnd) ?: return null
     var hglrc: HGLRC? = null
@@ -310,6 +323,7 @@ private fun tryCreateWin32OpenGLRenderer(
             if (hglrc == null || wglMakeCurrent(hdc, hglrc) == 0) {
                 if (hglrc != null) wglDeleteContext(hglrc)
                 ReleaseDC(hwnd, hdc)
+                wglMakeCurrent(prevDc, prevCtx)
                 return null
             }
 
@@ -320,22 +334,32 @@ private fun tryCreateWin32OpenGLRenderer(
             if (vendor.contains("Microsoft Corporation", ignoreCase = true) ||
                 renderer.contains("GDI Generic", ignoreCase = true)
             ) {
-                wglMakeCurrent(null, null)
+                wglMakeCurrent(prevDc, prevCtx)
                 wglDeleteContext(hglrc)
                 ReleaseDC(hwnd, hdc)
                 return null
             }
 
-            extensions.swapIntervalExt?.invoke(1)
+            extensions.swapIntervalExt?.invoke(0)
             directContext = DirectContext.makeGL()
-            return Win32OpenGLRenderer(hwnd, hdc, hglrc!!, directContext!!, transparent)
+            // Restore caller's previous WGL context (e.g., if a DialogWindow is created
+            // during another Window's composition/render pass).
+            wglMakeCurrent(prevDc, prevCtx)
+            return Win32OpenGLRenderer(
+                hwnd = hwnd,
+                hdc = hdc,
+                hglrc = hglrc!!,
+                directContext = directContext!!,
+                swapIntervalExt = extensions.swapIntervalExt,
+                transparent = transparent,
+            )
         }
     } catch (_: Throwable) {
         try {
             directContext?.abandon()
             directContext?.close()
         } catch (_: Throwable) {}
-        wglMakeCurrent(null, null)
+        wglMakeCurrent(prevDc, prevCtx)
         if (hglrc != null) wglDeleteContext(hglrc)
         ReleaseDC(hwnd, hdc)
         return null
@@ -347,24 +371,34 @@ internal class Win32OpenGLRenderer(
     private val hdc: HDC,
     private val hglrc: HGLRC,
     private val directContext: DirectContext,
+    private val swapIntervalExt: WglSwapIntervalExtFn? = null,
     private val transparent: Boolean = false,
 ) : Win32SurfaceRenderer {
 
+    override val isGpuAccelerated: Boolean = true
     private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
     private var renderTarget: BackendRenderTarget? = null
     private var surface: Surface? = null
     private var surfaceWidth = 0
     private var surfaceHeight = 0
+    private var currentSwapInterval = 0
 
     override fun render(
         width: Int,
         height: Int,
         draw: (Canvas, Int, Int) -> Unit,
         onSnapshot: ((Surface) -> Unit)?,
+        swapInterval: Int,
     ) {
         val safeW = width.coerceAtLeast(1)
         val safeH = height.coerceAtLeast(1)
         if (wglMakeCurrent(hdc, hglrc) == 0) return
+
+        val desiredInterval = swapInterval.coerceIn(0, 1)
+        if (swapIntervalExt != null && currentSwapInterval != desiredInterval) {
+            swapIntervalExt.invoke(desiredInterval)
+            currentSwapInterval = desiredInterval
+        }
 
         if (surface == null || surfaceWidth != safeW || surfaceHeight != safeH) {
             surface?.close()
@@ -410,12 +444,16 @@ internal class Win32OpenGLRenderer(
         } finally {
             canvas.restoreToCount(saveCount)
         }
+        // Re-ensure our WGL context is current in case draw() composed/disposed a nested window.
+        if (wglMakeCurrent(hdc, hglrc) == 0) return
         directContext.flushAndSubmit(currentSurface, syncCpu = onSnapshot != null)
         onSnapshot?.invoke(currentSurface)
         SwapBuffers(hdc)
     }
 
     override fun dispose() {
+        val prevDc = wglGetCurrentDC()
+        val prevCtx = wglGetCurrentContext()
         wglMakeCurrent(hdc, hglrc)
         surface?.close()
         surface = null
@@ -423,7 +461,11 @@ internal class Win32OpenGLRenderer(
         renderTarget = null
         directContext.abandon()
         directContext.close()
-        wglMakeCurrent(null, null)
+        if (prevCtx != null && prevCtx != hglrc) {
+            wglMakeCurrent(prevDc, prevCtx)
+        } else {
+            wglMakeCurrent(null, null)
+        }
         wglDeleteContext(hglrc)
         ReleaseDC(hwnd, hdc)
     }
@@ -433,6 +475,7 @@ internal class Win32SoftwareRenderer(
     private val hwnd: HWND,
     private val transparent: Boolean = false,
 ) : Win32SurfaceRenderer {
+    override val isGpuAccelerated: Boolean = false
     private val clearColorArgb: Int = if (transparent) 0x00000000 else 0xFF000000.toInt()
     private var surface: Surface? = null
     private var bitmap: Bitmap? = null
@@ -444,6 +487,7 @@ internal class Win32SoftwareRenderer(
         height: Int,
         draw: (Canvas, Int, Int) -> Unit,
         onSnapshot: ((Surface) -> Unit)?,
+        swapInterval: Int,
     ) {
         val safeW = width.coerceAtLeast(1)
         val safeH = height.coerceAtLeast(1)

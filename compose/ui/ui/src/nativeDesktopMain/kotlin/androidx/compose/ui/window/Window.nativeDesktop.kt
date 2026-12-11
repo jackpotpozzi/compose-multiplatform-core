@@ -136,6 +136,7 @@ fun Window(
         window.compositionLocalContext = compositionLocalContext
         window.exceptionHandler = exceptionHandlerFactory.exceptionHandler(window)
         if (window.title != title) window.title = title
+        if (window.icon !== icon) window.icon = icon
         if (window.resizable != resizable) window.resizable = resizable
         if (window.alwaysOnTop != alwaysOnTop) window.alwaysOnTop = alwaysOnTop
         if (window.enabled != enabled) window.enabled = enabled
@@ -185,6 +186,7 @@ fun Window(
 
     DisposableEffect(window) {
         window.compositionLocalContext = compositionLocalContext
+        if (window.icon !== icon) window.icon = icon
         window.setContent {
             scope.currentContent()
         }

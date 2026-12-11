@@ -72,6 +72,7 @@ fun DialogWindow(
     val currentOnKeyEvent by rememberUpdatedState(onKeyEvent)
     val currentContent by rememberUpdatedState(content)
     val exceptionHandlerFactory = LocalWindowExceptionHandlerFactory.current
+    val ownerWindow = LocalComposeWindow.current
     val compositionLocalContext by rememberUpdatedState(currentCompositionLocalContext)
     val coroutineContext = rememberCoroutineScope().coroutineContext
 
@@ -107,8 +108,10 @@ fun DialogWindow(
             undecorated = undecorated,
             transparent = transparent,
             resizable = resizable,
-            alwaysOnTop = alwaysOnTop || modalityType != DialogModalityType.Modeless,
+            alwaysOnTop = alwaysOnTop,
             focusable = focusable,
+            ownerWindow = ownerWindow,
+            modalityType = modalityType,
             coroutineContext = coroutineContext,
             onCloseRequestCallback = { currentOnCloseRequest() },
             onPreviewKeyEventCallback = { currentOnPreviewKeyEvent(it) },
@@ -140,6 +143,7 @@ fun DialogWindow(
         dialog.compositionLocalContext = compositionLocalContext
         dialog.exceptionHandler = exceptionHandlerFactory.exceptionHandler(dialog)
         if (dialog.title != title) dialog.title = title
+        if (dialog.icon !== icon) dialog.icon = icon
         if (dialog.resizable != resizable) dialog.resizable = resizable
         if (dialog.enabled != enabled) dialog.enabled = enabled
         if (dialog.focusable != focusable) dialog.focusable = focusable
@@ -174,10 +178,11 @@ fun DialogWindow(
 
     DisposableEffect(dialog) {
         dialog.compositionLocalContext = compositionLocalContext
+        if (dialog.icon !== icon) dialog.icon = icon
+        dialog.visible = visible
         dialog.setContent {
             scope.currentContent()
         }
-        dialog.visible = visible
         onDispose {
             dialog.dispose()
         }

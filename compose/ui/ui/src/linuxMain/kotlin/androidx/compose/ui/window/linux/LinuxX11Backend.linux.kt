@@ -828,6 +828,8 @@ internal class LinuxX11Window(
             if (!isDisposed) applySizeHints()
         }
 
+    override var maximumSizePx: IntSize? = null
+
     override val isFocused: Boolean get() = _isFocused
 
     override var placement: WindowPlacement

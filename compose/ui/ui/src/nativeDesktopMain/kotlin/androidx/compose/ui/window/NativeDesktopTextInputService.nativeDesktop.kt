@@ -24,6 +24,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.ImeOptions
 import androidx.compose.ui.text.input.PlatformTextInputService
 import androidx.compose.ui.text.input.SetComposingTextCommand
+import androidx.compose.ui.text.input.SetSelectionCommand
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlin.math.roundToInt
 
@@ -87,13 +88,36 @@ internal class NativeDesktopTextInputService(
         }
     }
 
-    fun setComposingText(text: String, cursorPosition: Int = 1) {
+    fun setComposingText(text: String, cursorPosition: Int = text.length) {
         val input = currentInput ?: return
-        input.onEditCommand(listOf(SetComposingTextCommand(text, cursorPosition)))
+        if (text.isEmpty()) {
+            cancelComposition()
+            return
+        }
+        val clampedCursor = cursorPosition.coerceIn(0, text.length)
+        val commands = mutableListOf<EditCommand>(SetComposingTextCommand(text, 1))
+        if (clampedCursor < text.length) {
+            val compStart = (input.value.composition ?: input.value.selection).min
+            commands.add(SetSelectionCommand(compStart + clampedCursor, compStart + clampedCursor))
+        }
+        input.onEditCommand(commands)
     }
 
     fun finishComposingText() {
         val input = currentInput ?: return
         input.onEditCommand(listOf(FinishComposingTextCommand()))
+    }
+
+    fun cancelComposition() {
+        val input = currentInput ?: return
+        if (input.value.composition != null) {
+            input.onEditCommand(listOf(SetComposingTextCommand("", 1)))
+        }
+    }
+
+    fun performImeAction(action: ImeAction? = null): Boolean {
+        val input = currentInput ?: return false
+        input.onImeActionPerformed(action ?: input.imeOptions.imeAction)
+        return true
     }
 }

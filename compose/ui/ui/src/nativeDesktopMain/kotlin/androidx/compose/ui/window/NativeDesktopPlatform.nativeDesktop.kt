@@ -64,6 +64,7 @@ internal interface NativeWindowBackend {
     var focusable: Boolean
     var darkTitleBar: Boolean
     var minimumSizePx: IntSize?
+    var maximumSizePx: IntSize?
     val isFocused: Boolean
     var placement: WindowPlacement
     var isMinimized: Boolean
@@ -77,6 +78,9 @@ internal interface NativeWindowBackend {
     fun startDragMove()
     fun setPointerIcon(pointerIcon: PointerIcon)
     fun setImeCursorRect(x: Int, y: Int, width: Int, height: Int)
+    fun endComposition() = Unit
+    fun setIcon(argbPixels: IntArray?, width: Int, height: Int) = Unit
+    fun setModalConfig(ownerHandle: Long?, applicationModal: Boolean) = Unit
     fun requestFrame()
     fun renderNow(
         frameTimeNanos: Long,
@@ -105,6 +109,7 @@ internal interface NativeWindowCallbacks {
     fun onKeyEvent(event: KeyEvent): Boolean
     fun onImeCommitText(text: String)
     fun onImePreeditText(text: String, cursorPos: Int)
+    fun onImeCancelComposition() = Unit
     fun onFilesDropped(files: List<String>, positionPx: Offset)
     fun onNeedRender(frameTimeNanos: Long)
 }

@@ -1362,6 +1362,8 @@ internal class LinuxWaylandWindow(
             if (!isDisposed) applySizeLimits()
         }
 
+    override var maximumSizePx: IntSize? = null
+
     override val isFocused: Boolean get() = _isFocused
 
     override var placement: WindowPlacement

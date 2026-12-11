@@ -27,18 +27,24 @@ import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.areAnyPressed
+import androidx.compose.ui.input.pointer.copy
+import androidx.compose.ui.input.pointer.isShiftPressed
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.window.NativeDesktopPlatform
 import androidx.compose.ui.window.NativeWindowBackend
 import androidx.compose.ui.window.NativeWindowCallbacks
 import androidx.compose.ui.window.WindowPlacement
+import kotlin.math.roundToInt
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.COpaquePointerVar
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.IntVar
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.cstr
@@ -55,20 +61,34 @@ import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKStringFromUtf16
 import kotlinx.cinterop.toLong
+import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.cinterop.wcstr
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.Surface
+import platform.posix.memcpy
 import platform.windows.AdjustWindowRectEx
+import platform.windows.BI_RGB
+import platform.windows.BITMAPINFO
+import platform.windows.BITMAPINFOHEADER
 import platform.windows.BeginPaint
+import platform.windows.CANDIDATEFORM
+import platform.windows.CFS_EXCLUDE
 import platform.windows.CFS_POINT
 import platform.windows.COMPOSITIONFORM
+import platform.windows.CPS_COMPLETE
 import platform.windows.CS_HREDRAW
 import platform.windows.CS_OWNDC
 import platform.windows.CS_VREDRAW
 import platform.windows.CW_USEDEFAULT
+import platform.windows.CreateBitmap
+import platform.windows.CreateDIBSection
+import platform.windows.CreateIconIndirect
 import platform.windows.CreateWindowExW
+import platform.windows.DIB_RGB_COLORS
 import platform.windows.DefWindowProcW
+import platform.windows.DeleteObject
+import platform.windows.DestroyIcon
 import platform.windows.DestroyWindow
 import platform.windows.DragAcceptFiles
 import platform.windows.DragFinish
@@ -77,7 +97,9 @@ import platform.windows.DragQueryPoint
 import platform.windows.EnableWindow
 import platform.windows.EndPaint
 import platform.windows.GCS_COMPSTR
+import platform.windows.GCS_CURSORPOS
 import platform.windows.GCS_RESULTSTR
+import platform.windows.GWLP_HWNDPARENT
 import platform.windows.GWL_EXSTYLE
 import platform.windows.GWL_STYLE
 import platform.windows.GetClientRect
@@ -91,6 +113,7 @@ import platform.windows.GetWindowLongW
 import platform.windows.GetWindowRect
 import platform.windows.HCURSOR
 import platform.windows.HDROP
+import platform.windows.HICON
 import platform.windows.HIMC
 import platform.windows.HMODULE
 import platform.windows.HTCAPTION
@@ -99,6 +122,9 @@ import platform.windows.HWND
 import platform.windows.HWND_NOTOPMOST
 import platform.windows.HWND_TOP
 import platform.windows.HWND_TOPMOST
+import platform.windows.ICONINFO
+import platform.windows.ICON_BIG
+import platform.windows.ICON_SMALL
 import platform.windows.IDC_ARROW
 import platform.windows.IDC_CROSS
 import platform.windows.IDC_HAND
@@ -126,6 +152,7 @@ import platform.windows.MONITORINFO
 import platform.windows.MONITOR_DEFAULTTONEAREST
 import platform.windows.MessageBoxW
 import platform.windows.MonitorFromWindow
+import platform.windows.NI_COMPOSITIONSTR
 import platform.windows.PAINTSTRUCT
 import platform.windows.POINT
 import platform.windows.RECT
@@ -149,6 +176,7 @@ import platform.windows.SetCursor
 import platform.windows.SetFocus
 import platform.windows.SetForegroundWindow
 import platform.windows.SetTimer
+import platform.windows.SetWindowLongPtrW
 import platform.windows.SetWindowLongW
 import platform.windows.SetWindowPos
 import platform.windows.SetWindowTextW
@@ -191,7 +219,9 @@ import platform.windows.WM_RBUTTONDOWN
 import platform.windows.WM_RBUTTONUP
 import platform.windows.WM_SETCURSOR
 import platform.windows.WM_SETFOCUS
+import platform.windows.WM_SETICON
 import platform.windows.WM_SIZE
+import platform.windows.WM_SIZING
 import platform.windows.WM_SYSKEYDOWN
 import platform.windows.WM_SYSKEYUP
 import platform.windows.WM_TIMER
@@ -220,20 +250,26 @@ private const val DWMWA_USE_IMMERSIVE_DARK_MODE: UInt = 20u
 
 private typealias SetProcessDpiAwarenessContextFn = CPointer<CFunction<(Long) -> Int>>
 private typealias GetDpiForWindowFn = CPointer<CFunction<(HWND?) -> UInt>>
+private typealias AdjustWindowRectExForDpiFn = CPointer<CFunction<(CPointer<RECT>?, UInt, Int, UInt, UInt) -> Int>>
 private typealias DwmSetWindowAttributeFn = CPointer<CFunction<(HWND?, UInt, COpaquePointer?, UInt) -> Int>>
 private typealias ImmGetContextFn = CPointer<CFunction<(HWND?) -> HIMC?>>
 private typealias ImmReleaseContextFn = CPointer<CFunction<(HWND?, HIMC?) -> Int>>
 private typealias ImmGetCompositionStringWFn = CPointer<CFunction<(HIMC?, UInt, COpaquePointer?, UInt) -> Int>>
 private typealias ImmSetCompositionWindowFn = CPointer<CFunction<(HIMC?, CPointer<COMPOSITIONFORM>?) -> Int>>
+private typealias ImmSetCandidateWindowFn = CPointer<CFunction<(HIMC?, CPointer<CANDIDATEFORM>?) -> Int>>
+private typealias ImmNotifyIMEFn = CPointer<CFunction<(HIMC?, UInt, UInt, UInt) -> Int>>
 
 internal object Win32DynamicApis {
     private var initialized = false
     var getDpiForWindow: GetDpiForWindowFn? = null
+    var adjustWindowRectExForDpi: AdjustWindowRectExForDpiFn? = null
     var dwmSetWindowAttribute: DwmSetWindowAttributeFn? = null
     var immGetContext: ImmGetContextFn? = null
     var immReleaseContext: ImmReleaseContextFn? = null
     var immGetCompositionStringW: ImmGetCompositionStringWFn? = null
     var immSetCompositionWindow: ImmSetCompositionWindowFn? = null
+    var immSetCandidateWindow: ImmSetCandidateWindowFn? = null
+    var immNotifyIME: ImmNotifyIMEFn? = null
 
     fun ensureInitialized() {
         if (initialized) return
@@ -248,6 +284,8 @@ internal object Win32DynamicApis {
                 setDpiCtx?.invoke(-4L)
                 getDpiForWindow = GetProcAddress(user32, "GetDpiForWindow".cstr.ptr)
                     ?.reinterpret<CFunction<(HWND?) -> UInt>>()
+                adjustWindowRectExForDpi = GetProcAddress(user32, "AdjustWindowRectExForDpi".cstr.ptr)
+                    ?.reinterpret<CFunction<(CPointer<RECT>?, UInt, Int, UInt, UInt) -> Int>>()
             }
 
             val dwmapi: HMODULE? = LoadLibraryW("dwmapi.dll".wcstr.ptr)
@@ -266,6 +304,10 @@ internal object Win32DynamicApis {
                     ?.reinterpret<CFunction<(HIMC?, UInt, COpaquePointer?, UInt) -> Int>>()
                 immSetCompositionWindow = GetProcAddress(imm32, "ImmSetCompositionWindow".cstr.ptr)
                     ?.reinterpret<CFunction<(HIMC?, CPointer<COMPOSITIONFORM>?) -> Int>>()
+                immSetCandidateWindow = GetProcAddress(imm32, "ImmSetCandidateWindow".cstr.ptr)
+                    ?.reinterpret<CFunction<(HIMC?, CPointer<CANDIDATEFORM>?) -> Int>>()
+                immNotifyIME = GetProcAddress(imm32, "ImmNotifyIME".cstr.ptr)
+                    ?.reinterpret<CFunction<(HIMC?, UInt, UInt, UInt) -> Int>>()
             }
         }
     }
@@ -300,6 +342,7 @@ internal object Win32DynamicApis {
 
 internal object Win32WindowRegistry {
     private val windows = mutableMapOf<Long, Win32Window>()
+    var onModalLoopTick: (() -> Unit)? = null
 
     fun register(hwnd: HWND, window: Win32Window) {
         windows[hwnd.rawValue.toLong()] = window
@@ -314,13 +357,23 @@ internal object Win32WindowRegistry {
         return windows[key]
     }
 
+    fun findByHandle(handle: Long): Win32Window? = windows[handle]
+
+    fun allWindows(): List<Win32Window> = windows.values.toList()
+
     fun hasPendingFrames(): Boolean = windows.values.any { it.needsFrame }
 
     fun renderDirtyWindows(frameTimeNanos: Long) {
-        val snapshot = windows.values.toList()
-        for (w in snapshot) {
-            if (w.needsFrame && !w.isDisposed) {
+        val dirty = windows.values.filter { it.needsFrame && !it.isDisposed }
+        if (dirty.isEmpty()) return
+        val lastIndex = dirty.lastIndex
+        for (i in dirty.indices) {
+            val w = dirty[i]
+            if (!w.isDisposed) {
                 w.needsFrame = false
+                // Prevent multi-window VSync stall: swap immediately (interval=0) for all
+                // preceding windows and wait for VSync (interval=1) at most once on the final window.
+                w.nextSwapInterval = if (i == lastIndex && !w.isInSizeMove) 1 else 0
                 w.triggerNeedRender(frameTimeNanos)
             }
         }
@@ -361,6 +414,7 @@ internal class Win32Window(
 
     internal var isDisposed = false
     internal var needsFrame = false
+    internal var nextSwapInterval = 1
 
     private val hwnd: HWND
     private var renderer: Win32SurfaceRenderer? = null
@@ -374,6 +428,7 @@ internal class Win32Window(
     private var _focusable = focusable
     private var _darkTitleBar = false
     private var _minimumSizePx: IntSize? = null
+    private var _maximumSizePx: IntSize? = null
     private var _placement = WindowPlacement.Floating
     private var _isMinimized = false
     private var _contentSizePx = IntSize(initialWidthPx.coerceAtLeast(1), initialHeightPx.coerceAtLeast(1))
@@ -388,6 +443,38 @@ internal class Win32Window(
     private var inSizeMove = false
     private var pendingHighSurrogate: Char = '\u0000'
     private var currentCursor: HCURSOR? = LoadCursorW(null, IDC_ARROW)
+    private var customIcon: HICON? = null
+
+    private var imeCursorX = 0
+    private var imeCursorY = 0
+    private var imeCursorW = 1
+    private var imeCursorH = 1
+    private var hasImeCursorRect = false
+
+    private var modalOwnerHandle: Long? = null
+    private var isApplicationModal: Boolean = false
+    private var modalityActive: Boolean = false
+    private val blockedWindows = mutableListOf<Win32Window>()
+    private var restoreFocusTarget: Win32Window? = null
+    private val modalDisabledBy = mutableSetOf<Win32Window>()
+
+    internal val isInSizeMove: Boolean
+        get() = inSizeMove
+
+    internal val isGpuAccelerated: Boolean
+        get() = renderer?.isGpuAccelerated == true
+
+    internal val currentCursorHandle: HCURSOR?
+        get() = currentCursor
+
+    internal val hasCustomIcon: Boolean
+        get() = customIcon != null
+
+    internal fun forceRendererForTest(preferSoftware: Boolean) {
+        if (isDisposed) return
+        renderer?.dispose()
+        renderer = createWin32SurfaceRenderer(hwnd, preferSoftware, transparent)
+    }
 
     init {
         Win32DynamicApis.ensureInitialized()
@@ -462,16 +549,27 @@ internal class Win32Window(
         set(value) {
             _visible = value
             if (!isDisposed) {
-                val cmd = when {
-                    !value -> SW_HIDE
-                    _isMinimized -> SW_MINIMIZE
-                    _placement == WindowPlacement.Maximized -> SW_MAXIMIZE
-                    !_focusable -> SW_SHOWNA
-                    else -> SW_SHOW
-                }
-                ShowWindow(hwnd, cmd)
                 if (value) {
+                    if (modalOwnerHandle != null || isApplicationModal) {
+                        activateModality()
+                    }
+                    val cmd = when {
+                        _isMinimized -> SW_MINIMIZE
+                        _placement == WindowPlacement.Maximized -> SW_MAXIMIZE
+                        !_focusable -> SW_SHOWNA
+                        else -> SW_SHOW
+                    }
+                    ShowWindow(hwnd, cmd)
+                    if (modalityActive && _focusable) {
+                        SetForegroundWindow(hwnd)
+                        SetFocus(hwnd)
+                    }
                     requestFrame()
+                } else {
+                    if (modalityActive) {
+                        deactivateModality(restoreFocus = true)
+                    }
+                    ShowWindow(hwnd, SW_HIDE)
                 }
             }
         }
@@ -515,10 +613,93 @@ internal class Win32Window(
         get() = _enabled
         set(value) {
             _enabled = value
-            if (!isDisposed) {
-                EnableWindow(hwnd, if (value) 1 else 0)
+            updateEffectiveEnabled()
+        }
+
+    internal fun isEffectivelyEnabled(): Boolean = _enabled && modalDisabledBy.isEmpty()
+
+    private fun updateEffectiveEnabled() {
+        if (!isDisposed) {
+            EnableWindow(hwnd, if (isEffectivelyEnabled()) 1 else 0)
+        }
+    }
+
+    internal fun addModalBlocker(blocker: Win32Window) {
+        if (modalDisabledBy.add(blocker)) {
+            updateEffectiveEnabled()
+        }
+    }
+
+    internal fun removeModalBlocker(blocker: Win32Window) {
+        if (modalDisabledBy.remove(blocker)) {
+            updateEffectiveEnabled()
+        }
+    }
+
+    override fun setModalConfig(ownerHandle: Long?, applicationModal: Boolean) {
+        modalOwnerHandle = ownerHandle?.takeIf { it != 0L && it != nativeHandle }
+        isApplicationModal = applicationModal
+        if (!isDisposed) {
+            val resolvedOwner = modalOwnerHandle
+            if (resolvedOwner != null) {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, resolvedOwner)
+            }
+            if (_visible && (resolvedOwner != null || applicationModal)) {
+                activateModality()
             }
         }
+    }
+
+    private fun activateModality() {
+        if (modalityActive || isDisposed) return
+        modalityActive = true
+        blockedWindows.clear()
+
+        val explicitOwner = modalOwnerHandle?.let { Win32WindowRegistry.findByHandle(it) }
+            ?.takeIf { !it.isDisposed && it !== this }
+        val foregroundWin = Win32WindowRegistry.find(GetForegroundWindow())
+            ?.takeIf { !it.isDisposed && it !== this }
+        restoreFocusTarget = explicitOwner ?: foregroundWin
+            ?: Win32WindowRegistry.allWindows().firstOrNull { !it.isDisposed && it !== this && it._visible }
+
+        val ownerToLink = explicitOwner ?: restoreFocusTarget
+        if (ownerToLink != null) {
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, ownerToLink.nativeHandle)
+        }
+
+        val targets = if (isApplicationModal) {
+            Win32WindowRegistry.allWindows().filter { !it.isDisposed && it !== this }
+        } else {
+            listOfNotNull(ownerToLink)
+        }
+        for (target in targets) {
+            target.addModalBlocker(this)
+            blockedWindows.add(target)
+        }
+    }
+
+    private fun deactivateModality(restoreFocus: Boolean) {
+        if (!modalityActive) return
+        modalityActive = false
+        for (target in blockedWindows) {
+            if (!target.isDisposed) {
+                target.removeModalBlocker(this)
+            }
+        }
+        blockedWindows.clear()
+
+        val focusTarget = restoreFocusTarget
+        restoreFocusTarget = null
+        if (restoreFocus &&
+            focusTarget != null &&
+            !focusTarget.isDisposed &&
+            focusTarget._visible &&
+            focusTarget.isEffectivelyEnabled()
+        ) {
+            SetForegroundWindow(focusTarget.hwnd)
+            SetFocus(focusTarget.hwnd)
+        }
+    }
 
     override var focusable: Boolean
         get() = _focusable
@@ -548,7 +729,39 @@ internal class Win32Window(
         get() = _minimumSizePx
         set(value) {
             _minimumSizePx = value
+            clampCurrentSizeToLimits()
         }
+
+    override var maximumSizePx: IntSize?
+        get() = _maximumSizePx
+        set(value) {
+            _maximumSizePx = value
+            clampCurrentSizeToLimits()
+        }
+
+    private fun clampSizeToLimits(width: Int, height: Int): IntSize {
+        var w = width.coerceAtLeast(1)
+        var h = height.coerceAtLeast(1)
+        _minimumSizePx?.let { min ->
+            w = w.coerceAtLeast(min.width.coerceAtLeast(1))
+            h = h.coerceAtLeast(min.height.coerceAtLeast(1))
+        }
+        _maximumSizePx?.let { max ->
+            val maxW = max.width.coerceAtLeast(_minimumSizePx?.width ?: 1)
+            val maxH = max.height.coerceAtLeast(_minimumSizePx?.height ?: 1)
+            w = w.coerceAtMost(maxW)
+            h = h.coerceAtMost(maxH)
+        }
+        return IntSize(w, h)
+    }
+
+    private fun clampCurrentSizeToLimits() {
+        if (isDisposed || _placement != WindowPlacement.Floating) return
+        val clamped = clampSizeToLimits(_contentSizePx.width, _contentSizePx.height)
+        if (clamped != _contentSizePx) {
+            setSizePx(clamped.width, clamped.height)
+        }
+    }
 
     override val isFocused: Boolean
         get() = !isDisposed && GetForegroundWindow() == hwnd
@@ -602,9 +815,10 @@ internal class Win32Window(
         }
 
     override fun setSizePx(width: Int, height: Int) {
-        val safeW = width.coerceAtLeast(1)
-        val safeH = height.coerceAtLeast(1)
-        _contentSizePx = IntSize(safeW, safeH)
+        val clamped = clampSizeToLimits(width, height)
+        val safeW = clamped.width
+        val safeH = clamped.height
+        _contentSizePx = clamped
         if (!isDisposed && _placement == WindowPlacement.Floating) {
             memScoped {
                 val rect = alloc<RECT>()
@@ -614,7 +828,7 @@ internal class Win32Window(
                 rect.bottom = safeH
                 val style = GetWindowLongW(hwnd, GWL_STYLE).toUInt()
                 val exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE).toUInt()
-                AdjustWindowRectEx(rect.ptr, style, 0, exStyle)
+                adjustClientRectForWindowDpi(rect.ptr, style, exStyle)
                 SetWindowPos(
                     hwnd,
                     null,
@@ -676,6 +890,16 @@ internal class Win32Window(
 
     override fun setImeCursorRect(x: Int, y: Int, width: Int, height: Int) {
         if (isDisposed) return
+        imeCursorX = x
+        imeCursorY = y
+        imeCursorW = width.coerceAtLeast(1)
+        imeCursorH = height.coerceAtLeast(1)
+        hasImeCursorRect = true
+        applyImeCompositionWindow()
+    }
+
+    private fun applyImeCompositionWindow() {
+        if (isDisposed || !hasImeCursorRect) return
         val getCtx = Win32DynamicApis.immGetContext ?: return
         val setWin = Win32DynamicApis.immSetCompositionWindow ?: return
         val releaseCtx = Win32DynamicApis.immReleaseContext ?: return
@@ -684,12 +908,112 @@ internal class Win32Window(
             memScoped {
                 val form = alloc<COMPOSITIONFORM>()
                 form.dwStyle = CFS_POINT.toUInt()
-                form.ptCurrentPos.x = x
-                form.ptCurrentPos.y = y + height
+                form.ptCurrentPos.x = imeCursorX
+                form.ptCurrentPos.y = imeCursorY + imeCursorH
                 setWin(himc, form.ptr)
+
+                val setCand = Win32DynamicApis.immSetCandidateWindow
+                if (setCand != null) {
+                    val cand = alloc<CANDIDATEFORM>()
+                    cand.dwIndex = 0u
+                    cand.dwStyle = CFS_EXCLUDE.toUInt()
+                    cand.ptCurrentPos.x = imeCursorX
+                    cand.ptCurrentPos.y = imeCursorY + imeCursorH
+                    cand.rcArea.left = imeCursorX
+                    cand.rcArea.top = imeCursorY
+                    cand.rcArea.right = imeCursorX + imeCursorW
+                    cand.rcArea.bottom = imeCursorY + imeCursorH
+                    setCand(himc, cand.ptr)
+                }
             }
         } finally {
             releaseCtx(hwnd, himc)
+        }
+    }
+
+    override fun endComposition() {
+        if (isDisposed) return
+        val getCtx = Win32DynamicApis.immGetContext ?: return
+        val notifyIme = Win32DynamicApis.immNotifyIME ?: return
+        val releaseCtx = Win32DynamicApis.immReleaseContext ?: return
+        val himc = getCtx(hwnd) ?: return
+        try {
+            notifyIme(himc, NI_COMPOSITIONSTR.toUInt(), CPS_COMPLETE.toUInt(), 0u)
+        } finally {
+            releaseCtx(hwnd, himc)
+        }
+    }
+
+    override fun setIcon(argbPixels: IntArray?, width: Int, height: Int) {
+        if (isDisposed) return
+        val previousIcon = customIcon
+        if (argbPixels == null || width <= 0 || height <= 0 || argbPixels.size < width * height) {
+            SendMessageW(hwnd, WM_SETICON.toUInt(), ICON_BIG.toULong(), 0L)
+            SendMessageW(hwnd, WM_SETICON.toUInt(), ICON_SMALL.toULong(), 0L)
+            customIcon = null
+            if (previousIcon != null) {
+                DestroyIcon(previousIcon)
+            }
+            return
+        }
+
+        val newIcon = createWin32IconFromArgb(argbPixels, width, height) ?: return
+        SendMessageW(hwnd, WM_SETICON.toUInt(), ICON_BIG.toULong(), newIcon.rawValue.toLong())
+        SendMessageW(hwnd, WM_SETICON.toUInt(), ICON_SMALL.toULong(), newIcon.rawValue.toLong())
+        customIcon = newIcon
+        if (previousIcon != null && previousIcon != newIcon) {
+            DestroyIcon(previousIcon)
+        }
+    }
+
+    private fun createWin32IconFromArgb(argbPixels: IntArray, width: Int, height: Int): HICON? = memScoped {
+        val hdc = GetDC(null) ?: return null
+        try {
+            val bmi = alloc<BITMAPINFO>()
+            bmi.bmiHeader.biSize = sizeOf<BITMAPINFOHEADER>().toUInt()
+            bmi.bmiHeader.biWidth = width
+            bmi.bmiHeader.biHeight = -height // top-down 32bpp DIB
+            bmi.bmiHeader.biPlanes = 1u
+            bmi.bmiHeader.biBitCount = 32u
+            bmi.bmiHeader.biCompression = BI_RGB.toUInt()
+
+            val bitsPtr = alloc<COpaquePointerVar>()
+            val colorBitmap = CreateDIBSection(
+                hdc,
+                bmi.ptr,
+                DIB_RGB_COLORS.toUInt(),
+                bitsPtr.ptr,
+                null,
+                0u,
+            ) ?: return null
+
+            val maskBitmap = CreateBitmap(width, height, 1u, 1u, null)
+            if (maskBitmap == null) {
+                DeleteObject(colorBitmap)
+                return null
+            }
+
+            try {
+                val dst = bitsPtr.value
+                if (dst == null) return null
+                val byteCount = (width * height * 4).toULong()
+                argbPixels.usePinned { pinned ->
+                    memcpy(dst, pinned.addressOf(0), byteCount)
+                }
+
+                val iconInfo = alloc<ICONINFO>()
+                iconInfo.fIcon = 1
+                iconInfo.xHotspot = 0u
+                iconInfo.yHotspot = 0u
+                iconInfo.hbmMask = maskBitmap
+                iconInfo.hbmColor = colorBitmap
+                CreateIconIndirect(iconInfo.ptr)
+            } finally {
+                DeleteObject(colorBitmap)
+                DeleteObject(maskBitmap)
+            }
+        } finally {
+            ReleaseDC(null, hdc)
         }
     }
 
@@ -706,8 +1030,16 @@ internal class Win32Window(
     ) {
         if (isDisposed) return
         val currentRenderer = renderer ?: return
+        val swapInterval = nextSwapInterval
+        nextSwapInterval = 1
         try {
-            currentRenderer.render(_contentSizePx.width, _contentSizePx.height, draw, onSnapshot)
+            currentRenderer.render(
+                width = _contentSizePx.width,
+                height = _contentSizePx.height,
+                draw = draw,
+                onSnapshot = onSnapshot,
+                swapInterval = swapInterval,
+            )
         } catch (_: Throwable) {
             // If GPU rendering fails mid-session, automatically fall back to software rendering.
             if (currentRenderer is Win32OpenGLRenderer) {
@@ -716,7 +1048,13 @@ internal class Win32Window(
                 } catch (_: Throwable) {}
                 val fallback = Win32SoftwareRenderer(hwnd, transparent)
                 renderer = fallback
-                fallback.render(_contentSizePx.width, _contentSizePx.height, draw, onSnapshot)
+                fallback.render(
+                    width = _contentSizePx.width,
+                    height = _contentSizePx.height,
+                    draw = draw,
+                    onSnapshot = onSnapshot,
+                    swapInterval = swapInterval,
+                )
             }
         }
     }
@@ -734,10 +1072,18 @@ internal class Win32Window(
 
     override fun dispose() {
         if (isDisposed) return
+        // Re-enable modal owners and restore focus BEFORE destroying the dialog HWND so
+        // Windows activates the owner instead of a background OS application.
+        deactivateModality(restoreFocus = true)
         isDisposed = true
         needsFrame = false
         renderer?.dispose()
         renderer = null
+        val iconToDestroy = customIcon
+        customIcon = null
+        if (iconToDestroy != null) {
+            DestroyIcon(iconToDestroy)
+        }
         Win32WindowRegistry.unregister(hwnd)
         DestroyWindow(hwnd)
     }
@@ -774,14 +1120,26 @@ internal class Win32Window(
                 SetTimer(hwnd, RESIZE_TIMER_ID, 16u, null)
                 return 0L
             }
+            WM_SIZING -> {
+                inSizeMove = true
+                nextSwapInterval = 0
+                needsFrame = false
+                callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
+                return 1L
+            }
             WM_EXITSIZEMOVE -> {
                 inSizeMove = false
                 KillTimer(hwnd, RESIZE_TIMER_ID)
+                refreshGeometryFromHwnd()
+                callbacks.onMoved(_positionPx.x, _positionPx.y)
+                callbacks.onResized(_contentSizePx.width, _contentSizePx.height, _density)
                 requestFrame()
                 return 0L
             }
             WM_TIMER -> {
                 if (inSizeMove && wParam == RESIZE_TIMER_ID) {
+                    Win32WindowRegistry.onModalLoopTick?.invoke()
+                    nextSwapInterval = 0
                     needsFrame = false
                     callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
                     return 0L
@@ -806,7 +1164,9 @@ internal class Win32Window(
                 if (width > 0 && height > 0) {
                     _contentSizePx = IntSize(width, height)
                     callbacks.onResized(width, height, _density)
-                    // Synchronous repaint during live resize eliminates flicker/black edges
+                    // Synchronous repaint during live resize eliminates flicker/black edges;
+                    // use swapInterval=0 during drag-resize to avoid VSync lag.
+                    nextSwapInterval = if (inSizeMove) 0 else 1
                     needsFrame = false
                     callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
                 }
@@ -818,7 +1178,9 @@ internal class Win32Window(
                 return 0L
             }
             WM_DPICHANGED -> {
-                val newDpi = ((wParam.toLong() shr 16) and 0xFFFFL).toInt()
+                val lowDpi = (wParam.toLong() and 0xFFFFL).toInt()
+                val highDpi = ((wParam.toLong() shr 16) and 0xFFFFL).toInt()
+                val newDpi = if (lowDpi > 0) lowDpi else highDpi
                 if (newDpi > 0) {
                     _density = newDpi / 96f
                 }
@@ -841,26 +1203,42 @@ internal class Win32Window(
                 }
                 refreshGeometryFromHwnd()
                 callbacks.onResized(_contentSizePx.width, _contentSizePx.height, _density)
+                nextSwapInterval = 0
+                needsFrame = false
+                callbacks.onNeedRender(Win32Clock.monotonicTimeNanos())
                 return 0L
             }
             WM_GETMINMAXINFO -> {
                 val minSize = _minimumSizePx
-                if (minSize != null && lParam != 0L) {
+                val maxSize = _maximumSizePx
+                if ((minSize != null || maxSize != null) && lParam != 0L) {
                     val mmi = kotlinx.cinterop.interpretCPointer<MINMAXINFO>(
                         kotlinx.cinterop.nativeNullPtr + lParam
                     )
                     if (mmi != null) {
                         memScoped {
-                            val rect = alloc<RECT>()
-                            rect.left = 0
-                            rect.top = 0
-                            rect.right = minSize.width
-                            rect.bottom = minSize.height
                             val style = GetWindowLongW(hwnd, GWL_STYLE).toUInt()
                             val exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE).toUInt()
-                            AdjustWindowRectEx(rect.ptr, style, 0, exStyle)
-                            mmi.pointed.ptMinTrackSize.x = rect.right - rect.left
-                            mmi.pointed.ptMinTrackSize.y = rect.bottom - rect.top
+                            if (minSize != null) {
+                                val rect = alloc<RECT>()
+                                rect.left = 0
+                                rect.top = 0
+                                rect.right = minSize.width.coerceAtLeast(1)
+                                rect.bottom = minSize.height.coerceAtLeast(1)
+                                adjustClientRectForWindowDpi(rect.ptr, style, exStyle)
+                                mmi.pointed.ptMinTrackSize.x = rect.right - rect.left
+                                mmi.pointed.ptMinTrackSize.y = rect.bottom - rect.top
+                            }
+                            if (maxSize != null) {
+                                val rect = alloc<RECT>()
+                                rect.left = 0
+                                rect.top = 0
+                                rect.right = maxSize.width.coerceAtLeast(minSize?.width ?: 1)
+                                rect.bottom = maxSize.height.coerceAtLeast(minSize?.height ?: 1)
+                                adjustClientRectForWindowDpi(rect.ptr, style, exStyle)
+                                mmi.pointed.ptMaxTrackSize.x = rect.right - rect.left
+                                mmi.pointed.ptMaxTrackSize.y = rect.bottom - rect.top
+                            }
                         }
                         return 0L
                     }
@@ -871,6 +1249,7 @@ internal class Win32Window(
                 return 0L
             }
             WM_KILLFOCUS -> {
+                pendingHighSurrogate = '\u0000'
                 callbacks.onFocusChanged(false)
                 return 0L
             }
@@ -925,8 +1304,8 @@ internal class Win32Window(
                 return 0L
             }
             WM_LBUTTONUP -> {
-                ReleaseCapture()
-                dispatchMouseButton(PointerEventType.Release, PointerButton.Primary, wParam, lParam)
+                val buttons = dispatchMouseButton(PointerEventType.Release, PointerButton.Primary, wParam, lParam)
+                if (!buttons.areAnyPressed) ReleaseCapture()
                 return 0L
             }
             WM_RBUTTONDOWN -> {
@@ -935,8 +1314,8 @@ internal class Win32Window(
                 return 0L
             }
             WM_RBUTTONUP -> {
-                ReleaseCapture()
-                dispatchMouseButton(PointerEventType.Release, PointerButton.Secondary, wParam, lParam)
+                val buttons = dispatchMouseButton(PointerEventType.Release, PointerButton.Secondary, wParam, lParam)
+                if (!buttons.areAnyPressed) ReleaseCapture()
                 return 0L
             }
             WM_MBUTTONDOWN -> {
@@ -945,38 +1324,54 @@ internal class Win32Window(
                 return 0L
             }
             WM_MBUTTONUP -> {
-                ReleaseCapture()
-                dispatchMouseButton(PointerEventType.Release, PointerButton.Tertiary, wParam, lParam)
+                val buttons = dispatchMouseButton(PointerEventType.Release, PointerButton.Tertiary, wParam, lParam)
+                if (!buttons.areAnyPressed) ReleaseCapture()
                 return 0L
             }
             WM_XBUTTONDOWN -> {
-                SetCapture(hwnd)
                 val xBtn = ((wParam.toLong() shr 16) and 0xFFFFL).toInt()
-                val button = if (xBtn == XBUTTON1) PointerButton.Back else PointerButton.Forward
+                val button = when (xBtn) {
+                    XBUTTON1 -> PointerButton.Back
+                    XBUTTON2 -> PointerButton.Forward
+                    else -> return 0L
+                }
+                SetCapture(hwnd)
                 dispatchMouseButton(PointerEventType.Press, button, wParam, lParam)
                 return 1L
             }
             WM_XBUTTONUP -> {
-                ReleaseCapture()
                 val xBtn = ((wParam.toLong() shr 16) and 0xFFFFL).toInt()
-                val button = if (xBtn == XBUTTON1) PointerButton.Back else PointerButton.Forward
-                dispatchMouseButton(PointerEventType.Release, button, wParam, lParam)
+                val button = when (xBtn) {
+                    XBUTTON1 -> PointerButton.Back
+                    XBUTTON2 -> PointerButton.Forward
+                    else -> return 0L
+                }
+                val buttons = dispatchMouseButton(PointerEventType.Release, button, wParam, lParam)
+                if (!buttons.areAnyPressed) ReleaseCapture()
                 return 1L
             }
             WM_MOUSEWHEEL -> {
-                val delta = ((wParam.toLong() shr 16) and 0xFFFFL).toShort().toFloat() / WHEEL_DELTA.toFloat()
+                val rawDelta = ((wParam.toLong() shr 16) and 0xFFFFL).toShort().toFloat()
+                val delta = rawDelta / WHEEL_DELTA.toFloat()
                 val pos = screenToClientMousePos(lParam)
+                val mods = currentWin32KeyboardModifiers()
+                val scrollDelta = if (mods.isShiftPressed) {
+                    Offset(x = -delta, y = 0f)
+                } else {
+                    Offset(x = 0f, y = -delta)
+                }
                 callbacks.onPointerEvent(
                     eventType = PointerEventType.Scroll,
                     positionPx = pos,
-                    scrollDelta = Offset(x = 0f, y = -delta),
+                    scrollDelta = scrollDelta,
                     buttons = extractPointerButtons(wParam),
-                    modifiers = currentWin32KeyboardModifiers(),
+                    modifiers = mods,
                 )
                 return 0L
             }
             WM_MOUSEHWHEEL -> {
-                val delta = ((wParam.toLong() shr 16) and 0xFFFFL).toShort().toFloat() / WHEEL_DELTA.toFloat()
+                val rawDelta = ((wParam.toLong() shr 16) and 0xFFFFL).toShort().toFloat()
+                val delta = rawDelta / WHEEL_DELTA.toFloat()
                 val pos = screenToClientMousePos(lParam)
                 callbacks.onPointerEvent(
                     eventType = PointerEventType.Scroll,
@@ -1013,9 +1408,12 @@ internal class Win32Window(
                     }
                 } else {
                     pendingHighSurrogate = '\u0000'
-                    callbacks.onKeyEvent(
-                        createWin32KeyEvent(Key.Unknown, KeyEventType.KeyDown, codePoint = unit.code)
-                    )
+                    val code = unit.code
+                    if (code >= 0x20 && code != 0x7F) {
+                        callbacks.onKeyEvent(
+                            createWin32KeyEvent(Key.Unknown, KeyEventType.KeyDown, codePoint = code)
+                        )
+                    }
                 }
                 return 0L
             }
@@ -1024,7 +1422,7 @@ internal class Win32Window(
                     return 1L
                 }
                 val cp = wParam.toInt()
-                if (cp > 0) {
+                if (cp >= 0x20 && cp != 0x7F) {
                     callbacks.onKeyEvent(
                         createWin32KeyEvent(Key.Unknown, KeyEventType.KeyDown, codePoint = cp)
                     )
@@ -1032,24 +1430,38 @@ internal class Win32Window(
                 return 0L
             }
             WM_IME_STARTCOMPOSITION -> {
+                applyImeCompositionWindow()
                 return 0L
             }
             WM_IME_COMPOSITION -> {
+                applyImeCompositionWindow()
                 val flags = lParam.toInt()
+                if (flags == 0) {
+                    callbacks.onImeCancelComposition()
+                    return 0L
+                }
+                var handled = false
                 if ((flags and GCS_RESULTSTR) != 0) {
                     val committed = readImeString(GCS_RESULTSTR.toUInt())
                     if (!committed.isNullOrEmpty()) {
                         callbacks.onImeCommitText(committed)
                     }
+                    handled = true
                 }
                 if ((flags and GCS_COMPSTR) != 0) {
                     val composing = readImeString(GCS_COMPSTR.toUInt()) ?: ""
-                    callbacks.onImePreeditText(composing, composing.length)
+                    val cursorPos = if ((flags and GCS_CURSORPOS) != 0) {
+                        readImeCursorPos(composing.length)
+                    } else {
+                        composing.length
+                    }
+                    callbacks.onImePreeditText(composing, cursorPos)
+                    handled = true
                 }
-                return 0L
+                if (handled) return 0L
             }
             WM_IME_ENDCOMPOSITION -> {
-                callbacks.onImePreeditText("", 0)
+                callbacks.onImeCancelComposition()
                 return 0L
             }
             WM_DROPFILES -> {
@@ -1107,19 +1519,58 @@ internal class Win32Window(
         }
     }
 
+    private fun readImeCursorPos(fallback: Int): Int {
+        val getCtx = Win32DynamicApis.immGetContext ?: return fallback
+        val getStr = Win32DynamicApis.immGetCompositionStringW ?: return fallback
+        val releaseCtx = Win32DynamicApis.immReleaseContext ?: return fallback
+        val himc = getCtx(hwnd) ?: return fallback
+        return try {
+            val pos = getStr(himc, GCS_CURSORPOS.toUInt(), null, 0u)
+            if (pos >= 0) pos.coerceIn(0, fallback) else fallback
+        } finally {
+            releaseCtx(hwnd, himc)
+        }
+    }
+
+    private fun adjustClientRectForWindowDpi(
+        rect: CPointer<RECT>,
+        style: UInt,
+        exStyle: UInt,
+    ) {
+        val adjustForDpi = Win32DynamicApis.adjustWindowRectExForDpi
+        if (adjustForDpi != null) {
+            val dpi = (_density * 96f).roundToInt().coerceAtLeast(48).toUInt()
+            if (adjustForDpi(rect, style, 0, exStyle, dpi) != 0) {
+                return
+            }
+        }
+        AdjustWindowRectEx(rect, style, 0, exStyle)
+    }
+
     private fun dispatchMouseButton(
         eventType: PointerEventType,
         button: PointerButton,
         wParam: WPARAM,
         lParam: LPARAM,
-    ) {
+    ): PointerButtons {
+        val pressed = eventType == PointerEventType.Press
+        val raw = extractPointerButtons(wParam)
+        val buttons = when (button) {
+            PointerButton.Primary -> raw.copy(isPrimaryPressed = pressed)
+            PointerButton.Secondary -> raw.copy(isSecondaryPressed = pressed)
+            PointerButton.Tertiary -> raw.copy(isTertiaryPressed = pressed)
+            PointerButton.Back -> raw.copy(isBackPressed = pressed)
+            PointerButton.Forward -> raw.copy(isForwardPressed = pressed)
+            else -> raw
+        }
         callbacks.onPointerEvent(
             eventType = eventType,
             positionPx = extractMousePos(lParam),
             button = button,
-            buttons = extractPointerButtons(wParam),
+            buttons = buttons,
             modifiers = currentWin32KeyboardModifiers(),
         )
+        return buttons
     }
 
     private fun extractMousePos(lParam: LPARAM): Offset {
