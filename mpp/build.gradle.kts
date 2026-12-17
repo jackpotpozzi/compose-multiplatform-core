@@ -93,7 +93,7 @@ tasks.register("testIos") {
 
 tasks.register("testRuntimeNative") {
     group = "Compose Multiplatform"
-    dependsOn(":compose:runtime:runtime:macosX64Test")
+    dependsOn(":compose:runtime:runtime:macosArm64Test")
 }
 
 tasks.register("testComposeModules") { // used in https://github.com/JetBrains/androidx/tree/jb-main/.github/workflows

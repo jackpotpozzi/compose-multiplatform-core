@@ -783,7 +783,7 @@ internal constructor(
         }
     }
 
-    private fun tryRunPrefetch(result: PagerMeasureResult) = Snapshot.withoutReadObservation {
+    private fun tryRunPrefetch(result: PagerMeasureResult): Unit = Snapshot.withoutReadObservation {
         if (!prefetchingEnabled) return
         if (result.beyondViewportPageCount >= pageCount) return
         if (abs(previousPassDelta) <= 0.5f) return

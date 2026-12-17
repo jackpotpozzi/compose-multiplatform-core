@@ -497,6 +497,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     }
 
     @JvmOverloads
+    @Suppress("DEPRECATION")
     fun androidNativeX86(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("androidNativeX86") {
             supportedPlatforms.add(PlatformIdentifier.ANDROID_NATIVE_X86)
@@ -508,6 +509,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
         }
 
     @JvmOverloads
+    @Suppress("DEPRECATION")
     fun androidNativeX64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("androidNativeX64") {
             supportedPlatforms.add(PlatformIdentifier.ANDROID_NATIVE_X64)
@@ -519,6 +521,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
         }
 
     @JvmOverloads
+    @Suppress("DEPRECATION")
     fun androidNativeArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("androidNativeArm64") {
             supportedPlatforms.add(PlatformIdentifier.ANDROID_NATIVE_ARM64)
@@ -530,6 +533,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
         }
 
     @JvmOverloads
+    @Suppress("DEPRECATION")
     fun androidNativeArm32(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("androidNativeArm32") {
             supportedPlatforms.add(PlatformIdentifier.ANDROID_NATIVE_ARM32)
@@ -623,7 +627,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     @JvmOverloads
     fun watchos(block: Action<KotlinNativeTarget>? = null): List<KotlinNativeTarget> {
         return listOfNotNull(
-            watchosArm32(block),
+            // Kotlin 2.5.0 dropped watchosArm32 target support.
             watchosArm64(block),
             // TODO(https://youtrack.jetbrains.com/issue/CMP-9513) publish it
             // watchosDeviceArm64()
@@ -632,15 +636,12 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     }
 
     @JvmOverloads
-    fun watchosArm32(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
-        potentiallyRedirecting("watchosArm32") {
-            supportedPlatforms.add(PlatformIdentifier.WATCHOS_ARM_32)
-            if (project.enableMac()) {
-                kotlinExtension.watchosArm32 { block?.execute(this) }
-            } else {
-                null
-            }
-        }
+    fun watchosArm32(
+        @Suppress("UNUSED_PARAMETER") block: Action<KotlinNativeTarget>? = null
+    ): KotlinNativeTarget? {
+        // Kotlin 2.5.0 dropped watchosArm32 target support.
+        return null
+    }
 
     @JvmOverloads
     fun watchosArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =

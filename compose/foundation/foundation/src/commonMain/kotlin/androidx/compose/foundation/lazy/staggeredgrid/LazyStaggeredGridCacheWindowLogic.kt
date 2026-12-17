@@ -188,7 +188,7 @@ internal class LazyStaggeredGridCacheWindowScope(
             return@with nextItemIndex
         }
 
-    override fun getNextStartItemIndexInLane(lane: Int, currentItemIndex: Int) =
+    override fun getNextStartItemIndexInLane(lane: Int, currentItemIndex: Int): Int =
         with(laneInfo) {
             if (currentItemIndex < layoutInfo.laneCount) return -1
             val previousItemIndex = findPreviousItemIndex(currentItemIndex, lane)

@@ -1655,9 +1655,8 @@ internal fun Project.hasAndroidMultiplatformPlugin(): Boolean =
     extensions.findByType(AndroidXMultiplatformExtension::class.java)?.hasAndroidMultiplatform()
         ?: false
 
-@Suppress("DEPRECATION")
-internal fun KotlinMultiplatformExtension.hasJavaEnabled(): Boolean =
-    targets.withType(KotlinJvmTarget::class.java).singleOrNull()?.withJavaEnabled ?: false
+// Kotlin 2.5.0 removed KotlinJvmTarget.withJavaEnabled (JVM targets compile Java by default).
+internal fun KotlinMultiplatformExtension.hasJavaEnabled(): Boolean = false
 
 internal fun KotlinMultiplatformExtension.hasJvmTarget(): Boolean =
     targets.withType(KotlinJvmTarget::class.java).isEmpty().not()
