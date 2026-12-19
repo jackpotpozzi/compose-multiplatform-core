@@ -25,6 +25,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.currentTimeMillis
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.isSpecified
@@ -40,6 +41,7 @@ import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.DefaultArchitectureComponentsOwner
 import androidx.compose.ui.platform.FrameRecomposer
@@ -53,6 +55,7 @@ import androidx.compose.ui.platform.createPlatformUriHandler
 import androidx.compose.ui.platform.registerSkikoComposeImplementation
 import androidx.compose.ui.scene.CanvasLayersComposeScene
 import androidx.compose.ui.scene.SingleComposeSceneRenderingScope
+import androidx.compose.ui.semantics.SemanticsOwner
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
@@ -64,6 +67,8 @@ import androidx.compose.ui.unit.toDpSize
 import androidx.compose.ui.unit.toSize
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.enableSavedStateHandles
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.math.abs
@@ -131,7 +136,12 @@ open class ComposeWindow internal constructor(
     private var renderedFrameCount = 0
     private var screenshotCaptured = false
     private var pendingScreenshotPath: String? = null
+    private var pendingSnapshotCallback: ((Surface) -> Unit)? = null
     private var lastScreenshotResult: Boolean = false
+    private var lastPointerButtons: PointerButtons = PointerButtons()
+    @OptIn(ExperimentalAtomicApi::class)
+    private val semanticsOwnersLock = AtomicInt(0)
+    private val trackedSemanticsOwners = LinkedHashSet<SemanticsOwner>()
 
     @OptIn(ExperimentalComposeUiApi::class)
     internal var exceptionHandler: WindowExceptionHandler? = null
@@ -198,7 +208,23 @@ open class ComposeWindow internal constructor(
     }
 
     private val platformContext: PlatformContext =
-        object : PlatformContext by PlatformContext.Empty() {
+        object : PlatformContext by PlatformContext.Empty(),
+            PlatformContext.SemanticsOwnerListener {
+            override fun onSemanticsOwnerAppended(semanticsOwner: SemanticsOwner) {
+                withSemanticsOwnersLock { trackedSemanticsOwners.add(semanticsOwner) }
+            }
+
+            override fun onSemanticsOwnerRemoved(semanticsOwner: SemanticsOwner) {
+                withSemanticsOwnersLock { trackedSemanticsOwners.remove(semanticsOwner) }
+            }
+
+            override fun onSemanticsChange(semanticsOwner: SemanticsOwner) = Unit
+
+            override fun onLayoutChange(semanticsOwner: SemanticsOwner, semanticsNodeId: Int) = Unit
+
+            override val semanticsOwnerListener: PlatformContext.SemanticsOwnerListener
+                get() = this
+
             override val windowInfo get() = _windowInfo
             override val clipboard: Clipboard get() = clipboardInstance
             override val uriHandler: UriHandler get() = uriHandlerInstance
@@ -284,15 +310,18 @@ open class ComposeWindow internal constructor(
             buttons: PointerButtons,
             modifiers: PointerKeyboardModifiers,
             timeMillis: Long,
+            type: PointerType,
         ) {
             if (isDisposed) return
             runCatchingWithHandler {
+                lastPointerButtons = buttons
                 _windowInfo.keyboardModifiers = modifiers
                 scene.sendPointerEvent(
                     eventType = eventType,
                     position = positionPx,
                     scrollDelta = scrollDelta,
                     timeMillis = timeMillis,
+                    type = type,
                     buttons = buttons,
                     keyboardModifiers = modifiers,
                     button = button,
@@ -556,6 +585,15 @@ open class ComposeWindow internal constructor(
     val density: Density
         get() = scene.density
 
+    val semanticsOwners: Collection<SemanticsOwner>
+        get() = withSemanticsOwnersLock { trackedSemanticsOwners.toList() }
+
+    val renderedFrames: Long
+        get() = renderedFrameCount.toLong()
+
+    val contentSizePx: IntSize
+        get() = if (isDisposed) IntSize.Zero else backend.contentSizePx
+
     var compositionLocalContext: CompositionLocalContext?
         get() = if (isDisposed) null else scene.compositionLocalContext
         set(value) {
@@ -577,11 +615,96 @@ open class ComposeWindow internal constructor(
     }
 
     fun captureScreenshotToFile(path: String): Boolean {
-        if (isDisposed) return false
+        if (isDisposed || isRendering) return false
         pendingScreenshotPath = path
         lastScreenshotResult = false
-        renderFrame(NativeDesktopPlatform.monotonicTimeNanos())
+        try {
+            renderFrame(NativeDesktopPlatform.monotonicTimeNanos())
+        } finally {
+            if (pendingScreenshotPath == path) {
+                pendingScreenshotPath = null
+            }
+        }
         return lastScreenshotResult
+    }
+
+    fun captureScreenshotBytes(): ByteArray? {
+        if (isDisposed || isRendering) return null
+        var captured: ByteArray? = null
+        val previous = pendingSnapshotCallback
+        pendingSnapshotCallback = { surface ->
+            captured = encodeSurfaceAsPngBytes(surface)
+        }
+        try {
+            renderFrame(NativeDesktopPlatform.monotonicTimeNanos(), isAdHocCapture = true)
+        } finally {
+            pendingSnapshotCallback = previous
+        }
+        return captured
+    }
+
+    fun captureRegionBytes(xPx: Int, yPx: Int, widthPx: Int, heightPx: Int): ByteArray? {
+        if (isDisposed || isRendering || widthPx <= 0 || heightPx <= 0) return null
+        var captured: ByteArray? = null
+        val previous = pendingSnapshotCallback
+        pendingSnapshotCallback = { surface ->
+            captured = encodeSurfaceRegionAsPngBytes(surface, xPx, yPx, widthPx, heightPx)
+        }
+        try {
+            renderFrame(NativeDesktopPlatform.monotonicTimeNanos(), isAdHocCapture = true)
+        } finally {
+            pendingSnapshotCallback = previous
+        }
+        return captured
+    }
+
+    fun captureRegionToFile(path: String, xPx: Int, yPx: Int, widthPx: Int, heightPx: Int): Boolean {
+        val bytes = captureRegionBytes(xPx, yPx, widthPx, heightPx) ?: return false
+        return try {
+            NativeDesktopPlatform.writeBytesToFile(path, bytes)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun resizeContentPx(width: Int, height: Int) {
+        if (!isDisposed) {
+            backend.setSizePx(width.coerceAtLeast(1), height.coerceAtLeast(1))
+        }
+    }
+
+    fun injectPointerEvent(
+        eventType: PointerEventType,
+        positionPx: Offset,
+        scrollDelta: Offset = Offset.Zero,
+        button: PointerButton? = null,
+        buttons: PointerButtons? = null,
+        modifiers: PointerKeyboardModifiers? = null,
+        timeMillis: Long = currentTimeMillis(),
+        type: PointerType = PointerType.Mouse,
+    ) {
+        if (!isDisposed) {
+            callbacks.onPointerEvent(
+                eventType = eventType,
+                positionPx = positionPx,
+                scrollDelta = scrollDelta,
+                button = button,
+                buttons = buttons ?: lastPointerButtons,
+                modifiers = modifiers ?: _windowInfo.keyboardModifiers,
+                timeMillis = timeMillis,
+                type = type,
+            )
+        }
+    }
+
+    fun injectKeyEvent(event: KeyEvent): Boolean {
+        return if (isDisposed) false else callbacks.onKeyEvent(event)
+    }
+
+    fun injectImeCommitText(text: String) {
+        if (!isDisposed) {
+            callbacks.onImeCommitText(text)
+        }
     }
 
     fun setContent(
@@ -606,16 +729,17 @@ open class ComposeWindow internal constructor(
     fun dispose() {
         if (isDisposed) return
         isDisposed = true
-        archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
-        archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
-        archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
-        archComponentsOwner.viewModelStore.clear()
-        scene.close()
-        frameRecomposer.close()
-        backend.dispose()
+        runQuietly { archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE) }
+        runQuietly { archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_STOP) }
+        runQuietly { archComponentsOwner.lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY) }
+        runQuietly { archComponentsOwner.viewModelStore.clear() }
+        runQuietly { scene.close() }
+        withSemanticsOwnersLock { trackedSemanticsOwners.clear() }
+        runQuietly { frameRecomposer.close() }
+        runQuietly { backend.dispose() }
     }
 
-    private fun renderFrame(frameTimeNanos: Long) {
+    private fun renderFrame(frameTimeNanos: Long, isAdHocCapture: Boolean = false) {
         if (isDisposed) return
         if (isRendering) {
             backend.requestFrame()
@@ -628,25 +752,32 @@ open class ComposeWindow internal constructor(
         val nextFrameIndex = renderedFrameCount + 1
         val targetScreenshotFrame = if (exitAfterFrames > 0) exitAfterFrames else 2
         val autoScreenshotPath =
-            if (!screenshotCaptured && configuredScreenshot != null && nextFrameIndex >= targetScreenshotFrame) {
+            if (!isAdHocCapture && !screenshotCaptured && configuredScreenshot != null && nextFrameIndex >= targetScreenshotFrame) {
                 configuredScreenshot
             } else {
                 null
             }
-        val activeScreenshotPath = pendingScreenshotPath ?: autoScreenshotPath
+        val activeScreenshotPath = if (isAdHocCapture) null else (pendingScreenshotPath ?: autoScreenshotPath)
+        val extraSnapshotCallback = pendingSnapshotCallback
 
-        val snapshotCallback: ((Surface) -> Unit)? = activeScreenshotPath?.let { path ->
-            { surface: Surface ->
-                val ok = saveSurfaceAsPng(surface, path)
-                if (path == pendingScreenshotPath) {
-                    lastScreenshotResult = ok
-                    pendingScreenshotPath = null
+        val snapshotCallback: ((Surface) -> Unit)? =
+            if (activeScreenshotPath != null || extraSnapshotCallback != null) {
+                { surface: Surface ->
+                    if (activeScreenshotPath != null) {
+                        val ok = saveSurfaceAsPng(surface, activeScreenshotPath)
+                        if (activeScreenshotPath == pendingScreenshotPath) {
+                            lastScreenshotResult = ok
+                            pendingScreenshotPath = null
+                        }
+                        if (activeScreenshotPath == configuredScreenshot && ok) {
+                            screenshotCaptured = true
+                        }
+                    }
+                    extraSnapshotCallback?.invoke(surface)
                 }
-                if (path == configuredScreenshot && ok) {
-                    screenshotCaptured = true
-                }
+            } else {
+                null
             }
-        }
 
         runCatchingWithHandler {
             backend.renderNow(
@@ -668,19 +799,40 @@ open class ComposeWindow internal constructor(
                 },
                 onSnapshot = snapshotCallback,
             )
-            renderedFrameCount = nextFrameIndex
-            if (exitAfterFrames > 0) {
-                if (renderedFrameCount >= exitAfterFrames) {
-                    onCloseRequestCallback()
-                } else {
+            if (!isAdHocCapture) {
+                renderedFrameCount = nextFrameIndex
+                if (exitAfterFrames > 0) {
+                    if (renderedFrameCount >= exitAfterFrames) {
+                        onCloseRequestCallback()
+                    } else {
+                        backend.requestFrame()
+                    }
+                } else if (!screenshotCaptured && configuredScreenshot != null && renderedFrameCount < targetScreenshotFrame) {
                     backend.requestFrame()
                 }
-            } else if (!screenshotCaptured && configuredScreenshot != null && renderedFrameCount < targetScreenshotFrame) {
-                backend.requestFrame()
             }
         }
         } finally {
             isRendering = false
+        }
+    }
+
+    @OptIn(ExperimentalAtomicApi::class)
+    private inline fun <T> withSemanticsOwnersLock(block: () -> T): T {
+        while (!semanticsOwnersLock.compareAndSet(0, 1)) {
+            // Short spin around LinkedHashSet mutation or snapshot copy.
+        }
+        try {
+            return block()
+        } finally {
+            semanticsOwnersLock.store(0)
+        }
+    }
+
+    private inline fun runQuietly(block: () -> Unit) {
+        try {
+            block()
+        } catch (_: Throwable) {
         }
     }
 
@@ -851,6 +1003,55 @@ internal fun encodeSurfaceAsPngBytes(surface: Surface): ByteArray? {
         encodeSurfaceAsPngViaReadPixels(surface)
     } catch (_: Throwable) {
         encodeSurfaceAsPngViaReadPixels(surface)
+    }
+}
+
+internal fun encodeSurfaceRegionAsPngBytes(
+    surface: Surface,
+    xPx: Int,
+    yPx: Int,
+    widthPx: Int,
+    heightPx: Int,
+): ByteArray? {
+    val surfaceWidth = surface.width
+    val surfaceHeight = surface.height
+    if (surfaceWidth <= 0 || surfaceHeight <= 0 || widthPx <= 0 || heightPx <= 0) return null
+
+    val left = xPx.coerceIn(0, surfaceWidth)
+    val top = yPx.coerceIn(0, surfaceHeight)
+    val right = (xPx.toLong() + widthPx.toLong()).coerceIn(0L, surfaceWidth.toLong()).toInt()
+    val bottom = (yPx.toLong() + heightPx.toLong()).coerceIn(0L, surfaceHeight.toLong()).toInt()
+    val clampedWidth = right - left
+    val clampedHeight = bottom - top
+    if (clampedWidth <= 0 || clampedHeight <= 0) return null
+
+    val gpuContext = surface.recordingContext
+    if (gpuContext != null) {
+        gpuContext.flushAndSubmit(surface, syncCpu = true)
+    } else {
+        surface.flushAndSubmit(syncCpu = true)
+    }
+
+    val rasterBitmap = Bitmap()
+    return try {
+        val info = ImageInfo.makeN32Premul(clampedWidth, clampedHeight, ColorSpace.sRGB)
+        if (!rasterBitmap.allocPixels(info)) return null
+        if (!surface.readPixels(rasterBitmap, left, top)) return null
+        val rasterImage = Image.makeFromBitmap(rasterBitmap)
+        try {
+            val data = rasterImage.encodeToData(EncodedImageFormat.PNG) ?: return null
+            try {
+                data.bytes
+            } finally {
+                data.close()
+            }
+        } finally {
+            rasterImage.close()
+        }
+    } catch (_: Throwable) {
+        null
+    } finally {
+        rasterBitmap.close()
     }
 }
 

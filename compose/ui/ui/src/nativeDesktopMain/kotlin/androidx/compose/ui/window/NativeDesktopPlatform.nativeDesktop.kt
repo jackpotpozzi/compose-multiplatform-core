@@ -24,8 +24,10 @@ import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.PointerKeyboardModifiers
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import kotlin.concurrent.Volatile
 import kotlinx.coroutines.MainCoroutineDispatcher
 import org.jetbrains.skia.Canvas
 import org.jetbrains.skia.Surface
@@ -105,6 +107,7 @@ internal interface NativeWindowCallbacks {
         buttons: PointerButtons = PointerButtons(),
         modifiers: PointerKeyboardModifiers = PointerKeyboardModifiers(),
         timeMillis: Long = currentTimeMillis(),
+        type: PointerType = PointerType.Mouse,
     )
     fun onKeyEvent(event: KeyEvent): Boolean
     fun onImeCommitText(text: String)
@@ -122,13 +125,19 @@ internal interface NativeTrayBackend {
 }
 
 internal object NativeDesktopRuntimeConfig {
-    private data class ResolvedPlatformConfig(
+    internal data class ResolvedPlatformConfig(
         val screenshotPath: String?,
         val exitAfterFrames: Int,
+        val inspectSocketPath: String?,
     )
 
+    @Volatile
     private var explicitScreenshotPath: String? = null
+    @Volatile
     private var explicitExitAfterFrames: Int? = null
+    @Volatile
+    private var explicitInspectSocketPath: String? = null
+    @Volatile
     private var cachedPlatformConfig: ResolvedPlatformConfig? = null
 
     fun configureFromArgs(args: Array<String>) {
@@ -143,10 +152,20 @@ internal object NativeDesktopRuntimeConfig {
                     explicitScreenshotPath = args[++i].trim().ifEmpty { null }
                 }
                 arg.startsWith("--exit-after-frames=") -> {
-                    explicitExitAfterFrames = arg.removePrefix("--exit-after-frames=").trim().toIntOrNull()
+                    arg.removePrefix("--exit-after-frames=").trim().toIntOrNull()?.let {
+                        explicitExitAfterFrames = it
+                    }
                 }
                 arg == "--exit-after-frames" && i + 1 < args.size -> {
-                    explicitExitAfterFrames = args[++i].trim().toIntOrNull()
+                    args[++i].trim().toIntOrNull()?.let {
+                        explicitExitAfterFrames = it
+                    }
+                }
+                arg.startsWith("--inspect-socket=") -> {
+                    explicitInspectSocketPath = arg.removePrefix("--inspect-socket=").trim().ifEmpty { null }
+                }
+                arg == "--inspect-socket" && i + 1 < args.size -> {
+                    explicitInspectSocketPath = args[++i].trim().ifEmpty { null }
                 }
             }
             i++
@@ -156,23 +175,24 @@ internal object NativeDesktopRuntimeConfig {
     internal fun resetForTest() {
         explicitScreenshotPath = null
         explicitExitAfterFrames = null
+        explicitInspectSocketPath = null
         cachedPlatformConfig = null
     }
 
-    private fun resolvePlatformConfig(): ResolvedPlatformConfig {
-        cachedPlatformConfig?.let { return it }
-
-        val envScreenshot = NativeDesktopPlatform.getEnv("COMPOSE_SCREENSHOT_PATH")
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-        val envExitAfter = NativeDesktopPlatform.getEnv("COMPOSE_EXIT_AFTER_FRAMES")
-            ?.trim()
-            ?.toIntOrNull()
+    internal fun parsePlatformConfig(
+        envScreenshotRaw: String?,
+        envExitAfterRaw: String?,
+        envInspectSocketRaw: String?,
+        cmdArgs: List<String>,
+    ): ResolvedPlatformConfig {
+        val envScreenshot = envScreenshotRaw?.trim()?.takeIf { it.isNotEmpty() }
+        val envExitAfter = envExitAfterRaw?.trim()?.toIntOrNull()
+        val envInspectSocket = envInspectSocketRaw?.trim()?.takeIf { it.isNotEmpty() }
 
         var argScreenshot: String? = null
         var argExitAfter: Int? = null
-        if (envScreenshot == null || envExitAfter == null) {
-            val cmdArgs = NativeDesktopPlatform.getProcessArgs()
+        var argInspectSocket: String? = null
+        if (envScreenshot == null || envExitAfter == null || envInspectSocket == null) {
             var i = 0
             while (i < cmdArgs.size) {
                 val arg = cmdArgs[i]
@@ -199,6 +219,17 @@ internal object NativeDesktopRuntimeConfig {
                             argExitAfter = value
                         }
                     }
+                    arg.startsWith("--inspect-socket=") -> {
+                        if (argInspectSocket == null) {
+                            argInspectSocket = arg.removePrefix("--inspect-socket=").trim().ifEmpty { null }
+                        }
+                    }
+                    arg == "--inspect-socket" && i + 1 < cmdArgs.size -> {
+                        val value = cmdArgs[++i].trim().ifEmpty { null }
+                        if (argInspectSocket == null) {
+                            argInspectSocket = value
+                        }
+                    }
                 }
                 i++
             }
@@ -207,6 +238,25 @@ internal object NativeDesktopRuntimeConfig {
         return ResolvedPlatformConfig(
             screenshotPath = envScreenshot ?: argScreenshot,
             exitAfterFrames = envExitAfter ?: argExitAfter ?: 0,
+            inspectSocketPath = envInspectSocket ?: argInspectSocket,
+        )
+    }
+
+    private fun resolvePlatformConfig(): ResolvedPlatformConfig {
+        cachedPlatformConfig?.let { return it }
+
+        val envScreenshot = NativeDesktopPlatform.getEnv("COMPOSE_SCREENSHOT_PATH")
+        val envExitAfter = NativeDesktopPlatform.getEnv("COMPOSE_EXIT_AFTER_FRAMES")
+        val envInspectSocket = NativeDesktopPlatform.getEnv("COMPOSE_INSPECT_SOCKET")
+        val needsArgs = envScreenshot.isNullOrBlank() ||
+            envExitAfter?.trim()?.toIntOrNull() == null ||
+            envInspectSocket.isNullOrBlank()
+
+        return parsePlatformConfig(
+            envScreenshotRaw = envScreenshot,
+            envExitAfterRaw = envExitAfter,
+            envInspectSocketRaw = envInspectSocket,
+            cmdArgs = if (needsArgs) NativeDesktopPlatform.getProcessArgs() else emptyList(),
         ).also { cachedPlatformConfig = it }
     }
 
@@ -215,6 +265,9 @@ internal object NativeDesktopRuntimeConfig {
 
     val exitAfterFrames: Int
         get() = explicitExitAfterFrames ?: resolvePlatformConfig().exitAfterFrames
+
+    val inspectSocketPath: String?
+        get() = explicitInspectSocketPath ?: resolvePlatformConfig().inspectSocketPath
 }
 
 internal fun resetNativeDesktopRuntimeConfigForTest() {

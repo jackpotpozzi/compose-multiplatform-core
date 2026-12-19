@@ -26,17 +26,30 @@ import androidx.compose.ui.window.linux.LinuxX11Connection
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
-import kotlinx.cinterop.get
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.MainCoroutineDispatcher
+import platform.posix.EEXIST
+import platform.posix.EINTR
+import platform.posix.S_IFDIR
+import platform.posix.S_IFMT
+import platform.posix.clearerr
+import platform.posix.errno
 import platform.posix.fclose
+import platform.posix.ferror
+import platform.posix.fflush
 import platform.posix.fopen
 import platform.posix.fread
 import platform.posix.fwrite
 import platform.posix.getenv
+import platform.posix.memcpy
+import platform.posix.mkdir
+import platform.posix.stat
 
 internal actual object NativeDesktopPlatform {
     private val dispatcherImpl = LinuxMainDispatcher()
@@ -67,32 +80,54 @@ internal actual object NativeDesktopPlatform {
     actual fun getProcessArgs(): List<String> {
         val file = fopen("/proc/self/cmdline", "rb") ?: return emptyList()
         return try {
-            val raw = mutableListOf<Byte>()
+            val chunks = ArrayList<ByteArray>()
+            var total = 0L
             memScoped {
-                val buf = allocArray<ByteVar>(1024)
+                val bufferSize = 1024
+                val buf = allocArray<ByteVar>(bufferSize)
                 while (true) {
-                    val readCount = fread(buf, 1uL, 1024uL, file).toInt()
-                    if (readCount <= 0) break
-                    for (i in 0 until readCount) {
-                        raw.add(buf[i])
+                    val readCount = fread(buf, 1uL, bufferSize.toULong(), file)
+                    if (readCount > 0uL) {
+                        val count = readCount.toInt()
+                        total += count.toLong()
+                        if (total > Int.MAX_VALUE.toLong()) return emptyList()
+                        val chunk = ByteArray(count)
+                        chunk.usePinned { pinned ->
+                            memcpy(pinned.addressOf(0), buf, readCount)
+                        }
+                        chunks.add(chunk)
+                    }
+                    if (readCount < bufferSize.toULong()) {
+                        if (ferror(file) != 0) {
+                            if (errno == EINTR) {
+                                clearerr(file)
+                                continue
+                            }
+                            return emptyList()
+                        }
+                        break
                     }
                 }
             }
-            if (raw.isEmpty()) return emptyList()
+            if (total == 0L) return emptyList()
+            val raw = ByteArray(total.toInt())
+            var offset = 0
+            for (chunk in chunks) {
+                chunk.copyInto(raw, offset)
+                offset += chunk.size
+            }
             val args = mutableListOf<String>()
             var start = 0
             for (i in raw.indices) {
                 if (raw[i] == 0.toByte()) {
                     if (i > start) {
-                        val slice = ByteArray(i - start) { idx -> raw[start + idx] }
-                        args.add(slice.decodeToString())
+                        args.add(raw.copyOfRange(start, i).decodeToString())
                     }
                     start = i + 1
                 }
             }
             if (start < raw.size) {
-                val slice = ByteArray(raw.size - start) { idx -> raw[start + idx] }
-                args.add(slice.decodeToString())
+                args.add(raw.copyOfRange(start, raw.size).decodeToString())
             }
             args
         } finally {
@@ -101,18 +136,59 @@ internal actual object NativeDesktopPlatform {
     }
 
     actual fun writeBytesToFile(path: String, bytes: ByteArray): Boolean {
+        if (!ensureParentDirs(path)) return false
         val file = fopen(path, "wb") ?: return false
-        return try {
-            if (bytes.isEmpty()) {
+        var writeOk = false
+        try {
+            val wroteAll = if (bytes.isEmpty()) {
                 true
             } else {
                 bytes.usePinned { pinned ->
                     fwrite(pinned.addressOf(0), 1uL, bytes.size.toULong(), file) == bytes.size.toULong()
                 }
             }
+            writeOk = wroteAll && fflush(file) == 0
         } finally {
-            fclose(file)
+            if (fclose(file) != 0) {
+                writeOk = false
+            }
         }
+        return writeOk
+    }
+
+    private fun isDirectory(path: String): Boolean = memScoped {
+        val st = alloc<stat>()
+        if (stat(path, st.ptr) != 0) return false
+        (st.st_mode.toInt() and S_IFMT.toInt()) == S_IFDIR.toInt()
+    }
+
+    private fun ensureParentDirs(path: String): Boolean {
+        val lastSlash = path.lastIndexOf('/')
+        if (lastSlash <= 0) return true
+        val cleaned = path.substring(0, lastSlash).trimEnd('/')
+        if (cleaned.isEmpty() || isDirectory(cleaned)) return true
+
+        val current = StringBuilder()
+        var startIndex = 0
+        if (cleaned.startsWith('/')) {
+            current.append('/')
+            startIndex = 1
+        }
+        val segments = cleaned.substring(startIndex).split('/').filter { it.isNotEmpty() }
+        for (segment in segments) {
+            if (current.isNotEmpty() && current[current.length - 1] != '/') {
+                current.append('/')
+            }
+            current.append(segment)
+            val candidate = current.toString()
+            if (isDirectory(candidate)) continue
+            if (mkdir(candidate, 0x1ED.convert()) != 0) {
+                if (errno != EEXIST || !isDirectory(candidate)) {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     actual fun monotonicTimeNanos(): Long = LinuxClock.monotonicTimeNanos()
