@@ -45,13 +45,27 @@ class SingleComposeSceneRenderingScope(
 ) {
     private var isRendering = false
 
-    private inline fun postponingSceneInvalidations(crossinline block: () -> Unit) {
+    internal fun beginSceneRender() {
         check(!isRendering)
         isRendering = true
+    }
+
+    internal fun endSceneRender() {
+        isRendering = false
+    }
+
+    internal fun scheduleFrameIfInvalidated(scene: ComposeScene) {
+        if (scene.hasInvalidations()) {
+            scheduleFrame()
+        }
+    }
+
+    private inline fun postponingSceneInvalidations(crossinline block: () -> Unit) {
+        beginSceneRender()
         try {
             block()
         } finally {
-            isRendering = false
+            endSceneRender()
         }
     }
 
@@ -76,8 +90,33 @@ class SingleComposeSceneRenderingScope(
             measureAndLayout()
             draw(canvas)
         }
-        if (hasInvalidations()) {
-            scheduleFrame()
+        scheduleFrameIfInvalidated(this)
+    }
+
+    /**
+     * Timed variant of [render] that measures recompose, layout, and draw-recording phases
+     * via [nowNanos] and reports the phase durations in nanoseconds to [onPhases].
+     */
+    internal inline fun ComposeScene.renderTimed(
+        frameRecomposer: FrameRecomposer,
+        canvas: Canvas,
+        nanoTime: Long,
+        nowNanos: () -> Long,
+        onPhases: (recomposeNs: Long, layoutNs: Long, drawRecNs: Long) -> Unit,
+    ) {
+        beginSceneRender()
+        try {
+            val t0 = nowNanos()
+            frameRecomposer.performFrame(nanoTime)
+            val t1 = nowNanos()
+            measureAndLayout()
+            val t2 = nowNanos()
+            draw(canvas)
+            val t3 = nowNanos()
+            onPhases(t1 - t0, t2 - t1, t3 - t2)
+        } finally {
+            endSceneRender()
         }
+        scheduleFrameIfInvalidated(this)
     }
 }

@@ -513,12 +513,14 @@ internal class Win32Window(
     internal var isDisposed = false
     internal var needsFrame = false
     internal var nextSwapInterval = 0
+    private var currentRenderReason = "frame"
 
     private val hwnd: HWND
     private var renderer: Win32SurfaceRenderer? = null
     private var _refreshRateHz: Int = DEFAULT_REFRESH_RATE_HZ
     private var lastMonitor: HMONITOR? = null
     private var lastRenderedNanos: Long = 0L
+    private var lastSizeRenderNanos: Long = 0L
     private var lastRenderedSizePx: IntSize = IntSize.Zero
     private var lastRenderedDensity: Float = 0f
     internal var renderCountForTest: Int = 0
@@ -545,6 +547,7 @@ internal class Win32Window(
 
     private var isPointerInside = false
     private var inSizeMove = false
+    private var sizeMoveInitialClientSizePx: IntSize? = null
     private var pendingHighSurrogate: Char = '\u0000'
     private var currentCursorType: NativeDesktopCursorType = NativeDesktopCursorType.Default
     private var currentCursor: HCURSOR? = Win32CursorCache.get(NativeDesktopCursorType.Default)
@@ -577,6 +580,9 @@ internal class Win32Window(
 
     internal val frameIntervalNanos: Long
         get() = 1_000_000_000L / _refreshRateHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ)
+
+    internal val lastRenderedSizePxForTest: IntSize
+        get() = lastRenderedSizePx
 
     internal val currentCursorHandle: HCURSOR?
         get() = currentCursor
@@ -1174,6 +1180,13 @@ internal class Win32Window(
                 throw t
             }
         }
+        val trace = Win32FrameStats.enabled
+        val statsStartNs = if (trace) {
+            Win32FrameStats.resetPhases()
+            Win32Clock.monotonicTimeNanos()
+        } else {
+            0L
+        }
         try {
             currentRenderer.render(
                 width = width,
@@ -1195,6 +1208,17 @@ internal class Win32Window(
                 onSnapshot = onSnapshot,
                 swapInterval = swapInterval,
                 originalFailure = t,
+            )
+        }
+        if (trace) {
+            val endNs = Win32Clock.monotonicTimeNanos()
+            Win32FrameStats.recordFrame(
+                api = renderer?.apiName ?: currentRenderer.apiName,
+                reason = currentRenderReason,
+                width = width,
+                height = height,
+                totalNs = endNs - statsStartNs,
+                nowNanos = endNs,
             )
         }
     }
@@ -1274,11 +1298,20 @@ internal class Win32Window(
         }
     }
 
-    private fun renderSyncNow(frameTimeNanos: Long = Win32Clock.monotonicTimeNanos()) {
+    private fun renderSyncNow(
+        frameTimeNanos: Long = Win32Clock.monotonicTimeNanos(),
+        reason: String = "frame",
+    ) {
         if (isDisposed) return
         nextSwapInterval = 0
         needsFrame = false
-        callbacks.onNeedRender(frameTimeNanos)
+        val previousReason = currentRenderReason
+        currentRenderReason = reason
+        try {
+            callbacks.onNeedRender(frameTimeNanos)
+        } finally {
+            currentRenderReason = previousReason
+        }
     }
 
     override fun showErrorDialog(title: String, message: String) {
@@ -1339,13 +1372,15 @@ internal class Win32Window(
                         lastRenderedDensity == _density &&
                         (now - lastRenderedNanos) < frameIntervalNanos
                     if (!recentlyRenderedSameConfig) {
-                        renderSyncNow(now)
+                        renderSyncNow(now, reason = "paint")
                     }
                 }
                 return 0L
             }
             WM_ENTERSIZEMOVE -> {
                 inSizeMove = true
+                lastSizeRenderNanos = 0L
+                sizeMoveInitialClientSizePx = queryClientSizePx()
                 val timerMs = (1000 / _refreshRateHz.coerceIn(MIN_REFRESH_RATE_HZ, MAX_REFRESH_RATE_HZ))
                     .coerceIn(4, 16)
                     .toUInt()
@@ -1353,20 +1388,32 @@ internal class Win32Window(
                 return 0L
             }
             WM_SIZING -> {
+                if (!inSizeMove) {
+                    sizeMoveInitialClientSizePx = queryClientSizePx()
+                }
                 inSizeMove = true
                 // Defer rendering until the immediately following WM_SIZE delivers final client dimensions.
                 return 1L
             }
             WM_EXITSIZEMOVE -> {
                 inSizeMove = false
+                lastSizeRenderNanos = 0L
                 KillTimer(hwnd, RESIZE_TIMER_ID)
                 val prevSize = _contentSizePx
-                refreshGeometryFromHwnd()
+                val initialClientSize = sizeMoveInitialClientSizePx
+                sizeMoveInitialClientSizePx = null
+                val currentHwndClientSize = queryClientSizePx()
+                if (initialClientSize == null || currentHwndClientSize != initialClientSize) {
+                    refreshGeometryFromHwnd()
+                } else {
+                    refreshPositionFromHwnd()
+                }
                 refreshMonitorInfo(force = false)
                 callbacks.onMoved(_positionPx.x, _positionPx.y)
                 if (_contentSizePx != prevSize || _contentSizePx != lastRenderedSizePx) {
                     callbacks.onResized(_contentSizePx.width, _contentSizePx.height, _density)
-                    requestFrame()
+                    renderSyncNow(Win32Clock.monotonicTimeNanos(), reason = "size")
+                    ValidateRect(hwnd, null)
                 }
                 return 0L
             }
@@ -1377,7 +1424,8 @@ internal class Win32Window(
                     if (needsFrame &&
                         (lastRenderedNanos == 0L || (now - lastRenderedNanos) >= frameIntervalNanos)
                     ) {
-                        renderSyncNow(now)
+                        renderSyncNow(now, reason = "timer")
+                        lastSizeRenderNanos = Win32Clock.monotonicTimeNanos()
                     }
                     return 0L
                 }
@@ -1409,10 +1457,20 @@ internal class Win32Window(
                         lastRenderedSizePx == newSize &&
                         lastRenderedDensity == _density &&
                         (now - lastRenderedNanos) < frameIntervalNanos
-                    if (!alreadyRenderedSameConfig) {
+                    val deferRapidDragResize = inSizeMove &&
+                        sizeChanged &&
+                        lastSizeRenderNanos != 0L &&
+                        (now - lastSizeRenderNanos) < frameIntervalNanos
+                    if (!alreadyRenderedSameConfig && !deferRapidDragResize) {
                         // Single non-blocking synchronous render eliminates live-resize flicker
                         // while ValidateRect suppresses the duplicate trailing WM_PAINT.
-                        renderSyncNow(now)
+                        renderSyncNow(now, reason = "size")
+                        lastSizeRenderNanos = Win32Clock.monotonicTimeNanos()
+                        ValidateRect(hwnd, null)
+                    } else if (deferRapidDragResize) {
+                        // Coalesce intermediate drag-resize pixel sizes until WM_TIMER, a later
+                        // WM_SIZE past frameIntervalNanos, or WM_EXITSIZEMOVE.
+                        needsFrame = true
                         ValidateRect(hwnd, null)
                     } else {
                         needsFrame = false
@@ -1463,7 +1521,7 @@ internal class Win32Window(
                     lastRenderedDensity == _density &&
                     (now - lastRenderedNanos) < frameIntervalNanos
                 if (!alreadyRenderedForDpi) {
-                    renderSyncNow(now)
+                    renderSyncNow(now, reason = "dpi")
                     ValidateRect(hwnd, null)
                 } else {
                     needsFrame = false
@@ -1936,13 +1994,17 @@ internal class Win32Window(
         }
     }
 
-    private fun refreshGeometryFromHwnd() = memScoped {
+    private fun queryClientSizePx(): IntSize? = memScoped {
         val client = alloc<RECT>()
-        if (GetClientRect(hwnd, client.ptr) != 0) {
-            val w = (client.right - client.left).coerceAtLeast(1)
-            val h = (client.bottom - client.top).coerceAtLeast(1)
-            _contentSizePx = IntSize(w, h)
-        }
+        if (GetClientRect(hwnd, client.ptr) == 0) return null
+        IntSize(
+            (client.right - client.left).coerceAtLeast(1),
+            (client.bottom - client.top).coerceAtLeast(1),
+        )
+    }
+
+    private fun refreshGeometryFromHwnd() {
+        queryClientSizePx()?.let { _contentSizePx = it }
         refreshPositionFromHwnd()
     }
 

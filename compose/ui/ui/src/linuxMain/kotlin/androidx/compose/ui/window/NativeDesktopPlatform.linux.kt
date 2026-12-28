@@ -75,6 +75,9 @@ internal actual object NativeDesktopPlatform {
     actual val isTraySupported: Boolean
         get() = true
 
+    actual val isFrameStatsEnabled: Boolean
+        get() = false
+
     actual fun getEnv(name: String): String? = getenv(name)?.toKString()
 
     actual fun getProcessArgs(): List<String> {
@@ -192,6 +195,8 @@ internal actual object NativeDesktopPlatform {
     }
 
     actual fun monotonicTimeNanos(): Long = LinuxClock.monotonicTimeNanos()
+
+    actual fun recordComposePhases(recomposeNs: Long, layoutNs: Long, drawRecNs: Long) = Unit
 
     actual fun runEventLoop(shouldContinue: () -> Boolean) {
         dispatcherImpl.runLoopUntil(shouldContinue)

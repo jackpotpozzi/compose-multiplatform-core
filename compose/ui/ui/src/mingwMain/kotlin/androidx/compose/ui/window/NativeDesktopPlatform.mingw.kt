@@ -20,6 +20,7 @@ package androidx.compose.ui.window
 
 import androidx.compose.ui.window.win32.Win32Clock
 import androidx.compose.ui.window.win32.Win32DynamicApis
+import androidx.compose.ui.window.win32.Win32FrameStats
 import androidx.compose.ui.window.win32.Win32MainDispatcher
 import androidx.compose.ui.window.win32.Win32Tray
 import androidx.compose.ui.window.win32.Win32Window
@@ -63,6 +64,9 @@ internal actual object NativeDesktopPlatform {
 
     actual val isTraySupported: Boolean
         get() = true
+
+    actual val isFrameStatsEnabled: Boolean
+        get() = Win32FrameStats.enabled
 
     actual fun getEnv(name: String): String? = memScoped {
         val nameW = name.wcstr.ptr
@@ -189,6 +193,10 @@ internal actual object NativeDesktopPlatform {
     }
 
     actual fun monotonicTimeNanos(): Long = Win32Clock.monotonicTimeNanos()
+
+    actual fun recordComposePhases(recomposeNs: Long, layoutNs: Long, drawRecNs: Long) {
+        Win32FrameStats.recordComposePhases(recomposeNs, layoutNs, drawRecNs)
+    }
 
     actual fun runEventLoop(shouldContinue: () -> Boolean) {
         dispatcherImpl.runLoopUntil(shouldContinue)

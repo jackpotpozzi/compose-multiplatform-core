@@ -793,7 +793,17 @@ open class ComposeWindow internal constructor(
                     }
                     with(sceneRenderingScope) {
                         canvasHolder.drawInto(skiaCanvas) {
-                            scene.render(frameRecomposer, this@drawInto, frameTimeNanos)
+                            if (NativeDesktopPlatform.isFrameStatsEnabled) {
+                                scene.renderTimed(
+                                    frameRecomposer = frameRecomposer,
+                                    canvas = this@drawInto,
+                                    nanoTime = frameTimeNanos,
+                                    nowNanos = NativeDesktopPlatform::monotonicTimeNanos,
+                                    onPhases = NativeDesktopPlatform::recordComposePhases,
+                                )
+                            } else {
+                                scene.render(frameRecomposer, this@drawInto, frameTimeNanos)
+                            }
                         }
                     }
                 },

@@ -54,6 +54,7 @@ import org.jetbrains.skia.SurfaceOrigin
 import org.jetbrains.skia.SurfaceProps
 import org.jetbrains.skiko.NativeWin32Direct3DContext
 import org.jetbrains.skiko.Win32Direct3DGpuPreference
+import org.jetbrains.skiko.Win32Direct3DPresentResult
 import platform.opengl32.GL_RENDERER
 import platform.opengl32.GL_VENDOR
 import platform.opengl32.glGetString
@@ -195,6 +196,26 @@ internal fun createWin32SurfaceRenderer(
     }
 }
 
+private const val MIN_GPU_RESOURCE_CACHE_BYTES: Long = 64L * 1024L * 1024L
+private const val TARGET_GPU_RESOURCE_CACHE_BYTES: Long = 256L * 1024L * 1024L
+
+private fun tuneGpuResourceCache(
+    directContext: DirectContext,
+    adapterMemoryBytes: Long = 0L,
+) {
+    val target = if (adapterMemoryBytes > 0L) {
+        (adapterMemoryBytes / 4L).coerceIn(
+            MIN_GPU_RESOURCE_CACHE_BYTES,
+            TARGET_GPU_RESOURCE_CACHE_BYTES,
+        )
+    } else {
+        TARGET_GPU_RESOURCE_CACHE_BYTES
+    }
+    if (directContext.resourceCacheLimit < target) {
+        directContext.resourceCacheLimit = target
+    }
+}
+
 internal fun tryCreateWin32Direct3DRenderer(
     hwnd: HWND,
     width: Int,
@@ -210,6 +231,7 @@ internal fun tryCreateWin32Direct3DRenderer(
         gpuPreference = Win32Direct3DGpuPreference.HIGH_PERFORMANCE,
         surfaceProps = surfaceProps,
     ) ?: return null
+    tuneGpuResourceCache(context.directContext, context.adapterMemoryBytes)
     return Win32Direct3DRenderer(
         hwnd = hwnd,
         initialContext = context,
@@ -277,15 +299,14 @@ internal class Win32Direct3DRenderer(
         var needsRecovery = simulatedLoss || currentCtx == null || currentCtx.isDisposed || currentCtx.isDeviceLost
 
         if (!needsRecovery && currentCtx != null) {
-            val result = currentCtx.renderFrame(
+            val result = executeDirect3DFrame(
+                ctx = currentCtx,
                 width = safeW,
                 height = safeH,
                 syncInterval = desiredInterval,
                 onSnapshot = onSnapshot,
-            ) { canvas, w, h ->
-                canvas.clear(clearColorArgb)
-                draw(canvas, w, h)
-            }
+                draw = draw,
+            )
             if (!currentCtx.isDeviceLost && !result.isDeviceLost && (result.isSuccess || result.isOccluded)) {
                 return
             }
@@ -309,16 +330,16 @@ internal class Win32Direct3DRenderer(
                     )
                 }
                 if (recreated != null) {
+                    tuneGpuResourceCache(recreated.directContext, recreated.adapterMemoryBytes)
                     context = recreated
-                    val retryResult = recreated.renderFrame(
+                    val retryResult = executeDirect3DFrame(
+                        ctx = recreated,
                         width = safeW,
                         height = safeH,
                         syncInterval = desiredInterval,
                         onSnapshot = onSnapshot,
-                    ) { canvas, w, h ->
-                        canvas.clear(clearColorArgb)
-                        draw(canvas, w, h)
-                    }
+                        draw = draw,
+                    )
                     if (!recreated.isDeviceLost &&
                         !retryResult.isDeviceLost &&
                         (retryResult.isSuccess || retryResult.isOccluded)
@@ -332,6 +353,65 @@ internal class Win32Direct3DRenderer(
                 "Direct3D 12 device lost or present failed; falling back to secondary renderer"
             )
         }
+    }
+
+    private fun executeDirect3DFrame(
+        ctx: NativeWin32Direct3DContext,
+        width: Int,
+        height: Int,
+        syncInterval: Int,
+        onSnapshot: ((Surface) -> Unit)?,
+        draw: (Canvas, Int, Int) -> Unit,
+    ): Win32Direct3DPresentResult {
+        if (!Win32FrameStats.enabled) {
+            return ctx.renderFrame(
+                width = width,
+                height = height,
+                syncInterval = syncInterval,
+                onSnapshot = onSnapshot,
+            ) { canvas, w, h ->
+                canvas.clear(clearColorArgb)
+                draw(canvas, w, h)
+            }
+        }
+
+        val t0 = Win32Clock.monotonicTimeNanos()
+        val surface = ctx.acquireCurrentSurface(width, height)
+        val t1 = Win32Clock.monotonicTimeNanos()
+        Win32FrameStats.phaseAcquireNs += (t1 - t0)
+        if (surface == null) {
+            val hr = ctx.lastHResult.let { if (it < 0) it else 0x80004005.toInt() }
+            return Win32Direct3DPresentResult(hresult = hr, isDeviceLost = ctx.isDeviceLost)
+        }
+
+        val canvas = surface.canvas
+        val saveCount = canvas.save()
+        try {
+            canvas.clear(clearColorArgb)
+            draw(canvas, width, height)
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
+        val t2 = Win32Clock.monotonicTimeNanos()
+        Win32FrameStats.phaseDrawNs += (t2 - t1)
+
+        if (onSnapshot != null) {
+            ctx.directContext.flushAndSubmit(surface, syncCpu = true)
+            onSnapshot(surface)
+        }
+
+        val flushStartNs = Win32Clock.monotonicTimeNanos()
+        val flushed = ctx.flushForPresent(surface)
+        val presentStartNs = Win32Clock.monotonicTimeNanos()
+        Win32FrameStats.phaseFlushNs += (presentStartNs - flushStartNs)
+        if (!flushed) {
+            val hr = ctx.lastHResult.let { if (it < 0) it else 0x80004005.toInt() }
+            return Win32Direct3DPresentResult(hresult = hr, isDeviceLost = ctx.isDeviceLost)
+        }
+        val result = ctx.present(syncInterval)
+        val presentEndNs = Win32Clock.monotonicTimeNanos()
+        Win32FrameStats.phasePresentNs += (presentEndNs - presentStartNs)
+        return result
     }
 
     private fun disposeContextQuietly() {
@@ -544,7 +624,9 @@ internal fun tryCreateWin32OpenGLRenderer(
             }
 
             extensions.swapIntervalExt?.invoke(0)
-            directContext = DirectContext.makeGL()
+            val createdContext = DirectContext.makeGL()
+            tuneGpuResourceCache(createdContext)
+            directContext = createdContext
             // Restore caller's previous WGL context (e.g., if a DialogWindow is created
             // during another Window's composition/render pass).
             wglMakeCurrent(prevDc, prevCtx)
@@ -552,7 +634,7 @@ internal fun tryCreateWin32OpenGLRenderer(
                 hwnd = hwnd,
                 hdc = hdc,
                 hglrc = hglrc!!,
-                directContext = directContext!!,
+                directContext = createdContext,
                 swapIntervalExt = extensions.swapIntervalExt,
                 transparent = transparent,
             )
@@ -603,6 +685,8 @@ internal class Win32OpenGLRenderer(
         onSnapshot: ((Surface) -> Unit)?,
         swapInterval: Int,
     ) {
+        val trace = Win32FrameStats.enabled
+        val t0 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
         val safeW = width.coerceAtLeast(1)
         val safeH = height.coerceAtLeast(1)
         if (!ensureCurrent()) {
@@ -646,6 +730,8 @@ internal class Win32OpenGLRenderer(
             surfaceWidth = safeW
             surfaceHeight = safeH
         }
+        val t1 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+        if (trace) Win32FrameStats.phaseAcquireNs += (t1 - t0)
 
         val currentSurface = surface ?: return
         // Clear via Skia's Canvas rather than raw glClearColor/glClear/glViewport so Ganesh's
@@ -659,13 +745,24 @@ internal class Win32OpenGLRenderer(
         } finally {
             canvas.restoreToCount(saveCount)
         }
+        val t2 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+        if (trace) Win32FrameStats.phaseDrawNs += (t2 - t1)
+
         // Re-ensure our WGL context is current in case draw() composed/disposed a nested window.
         if (!ensureCurrent()) {
             throw Win32RendererFailureException("wglMakeCurrent failed after OpenGL draw")
         }
+        val flushStartNs = if (trace) Win32Clock.monotonicTimeNanos() else 0L
         directContext.flushAndSubmit(currentSurface, syncCpu = onSnapshot != null)
+        val flushEndNs = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+        if (trace) Win32FrameStats.phaseFlushNs += (flushEndNs - flushStartNs)
         onSnapshot?.invoke(currentSurface)
+        val presentStartNs = if (trace) Win32Clock.monotonicTimeNanos() else 0L
         SwapBuffers(hdc)
+        if (trace) {
+            val presentEndNs = Win32Clock.monotonicTimeNanos()
+            Win32FrameStats.phasePresentNs += (presentEndNs - presentStartNs)
+        }
     }
 
     override fun dispose() {
@@ -832,10 +929,14 @@ internal class Win32SoftwareRenderer(
         onSnapshot: ((Surface) -> Unit)?,
         swapInterval: Int,
     ) {
+        val trace = Win32FrameStats.enabled
+        val t0 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
         val safeW = width.coerceAtLeast(1)
         val safeH = height.coerceAtLeast(1)
         val currentSurface = ensureSurface(safeW, safeH) ?: return
         val dc = memDc ?: return
+        val t1 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+        if (trace) Win32FrameStats.phaseAcquireNs += (t1 - t0)
 
         val canvas = currentSurface.canvas
         val saveCount = canvas.save()
@@ -845,15 +946,25 @@ internal class Win32SoftwareRenderer(
         } finally {
             canvas.restoreToCount(saveCount)
         }
+        val t2 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+        if (trace) Win32FrameStats.phaseDrawNs += (t2 - t1)
+
         currentSurface.flush()
+        val flushEndNs = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+        if (trace) Win32FrameStats.phaseFlushNs += (flushEndNs - t2)
         onSnapshot?.invoke(currentSurface)
 
         val hdc = GetDC(hwnd) ?: return
+        val presentStartNs = if (trace) Win32Clock.monotonicTimeNanos() else 0L
         try {
             BitBlt(hdc, 0, 0, safeW, safeH, dc, 0, 0, SRCCOPY)
             GdiFlush()
         } finally {
             ReleaseDC(hwnd, hdc)
+        }
+        if (trace) {
+            val presentEndNs = Win32Clock.monotonicTimeNanos()
+            Win32FrameStats.phasePresentNs += (presentEndNs - presentStartNs)
         }
     }
 

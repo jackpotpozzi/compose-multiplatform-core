@@ -278,10 +278,12 @@ internal expect object NativeDesktopPlatform {
     val mainDispatcher: MainCoroutineDispatcher
     val defaultDensity: Float
     val isTraySupported: Boolean
+    val isFrameStatsEnabled: Boolean
     fun getEnv(name: String): String?
     fun getProcessArgs(): List<String>
     fun writeBytesToFile(path: String, bytes: ByteArray): Boolean
     fun monotonicTimeNanos(): Long
+    fun recordComposePhases(recomposeNs: Long, layoutNs: Long, drawRecNs: Long)
     fun runEventLoop(shouldContinue: () -> Boolean)
     fun wakeUpEventLoop()
     fun createWindow(

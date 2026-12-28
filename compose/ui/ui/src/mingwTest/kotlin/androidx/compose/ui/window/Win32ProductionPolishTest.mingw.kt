@@ -77,7 +77,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.win32.MAX_REFRESH_RATE_HZ
 import androidx.compose.ui.window.win32.MIN_REFRESH_RATE_HZ
 import androidx.compose.ui.window.win32.Win32Clock
+import androidx.compose.ui.window.win32.Win32Direct3DRenderer
+import androidx.compose.ui.window.win32.Win32FrameStats
 import androidx.compose.ui.window.win32.Win32RenderApi
+import androidx.compose.ui.window.win32.Win32SoftwareRenderer
 import androidx.compose.ui.window.win32.Win32Window
 import androidx.compose.ui.window.win32.Win32WindowRegistry
 import androidx.compose.ui.window.win32.queryMonitorRefreshRateHz
@@ -1385,6 +1388,81 @@ class Win32ProductionPolishTest {
         }
     }
 
+    @Test
+    fun win32LiveDragResizeBurstPacesIntermediateRendersAndRendersFinalSize() {
+        val window = ComposeWindow(
+            initialTitle = "LiveDragResizePacingTest",
+            initialWidthPx = 220,
+            initialHeightPx = 150,
+            undecorated = true,
+        )
+        try {
+            window.setContent {
+                Layout(
+                    modifier = Modifier.drawBehind { drawRect(Color(0xFF1A2538)) },
+                    measurePolicy = { _, c -> layout(c.maxWidth, c.maxHeight) {} },
+                )
+            }
+            // Warm up initial compose/renderer state before measuring resize burst pacing.
+            pumpWin32Turn(window, turns = 1)
+
+            val win32 = window.backend as Win32Window
+            val hwnd = window.hwnd()
+            val resizeSteps = listOf(
+                IntSize(240, 160),
+                IntSize(260, 180),
+                IntSize(280, 200),
+                IntSize(300, 220),
+                IntSize(320, 240),
+            )
+
+            win32.renderCountForTest = 0
+            SendMessageW(hwnd, WM_ENTERSIZEMOVE.toUInt(), 0uL, 0L)
+            for (step in resizeSteps) {
+                SendMessageW(
+                    hwnd,
+                    WM_SIZE.toUInt(),
+                    SIZE_RESTORED.toULong(),
+                    packMouseLParam(step.width, step.height),
+                )
+            }
+
+            assertEquals(
+                1,
+                win32.renderCountForTest,
+                "Expected 5 rapid WM_SIZE messages within frame interval to render once during burst, got ${win32.renderCountForTest}",
+            )
+            assertEquals(resizeSteps.last(), win32.contentSizePx)
+
+            SendMessageW(hwnd, WM_EXITSIZEMOVE.toUInt(), 0uL, 0L)
+            assertFalse(win32.isInSizeMove)
+            assertTrue(
+                win32.renderCountForTest < resizeSteps.size,
+                "Expected paced render count < ${resizeSteps.size}, got ${win32.renderCountForTest}",
+            )
+            assertEquals(
+                2,
+                win32.renderCountForTest,
+                "Expected 1 burst render + 1 WM_EXITSIZEMOVE catch-up render, got ${win32.renderCountForTest}",
+            )
+            assertEquals(resizeSteps.last(), win32.contentSizePx)
+            assertEquals(resizeSteps.last(), win32.lastRenderedSizePxForTest)
+            when (val renderer = win32.activeRenderer) {
+                is Win32Direct3DRenderer -> {
+                    assertEquals(resizeSteps.last().width, renderer.currentWidth)
+                    assertEquals(resizeSteps.last().height, renderer.currentHeight)
+                }
+                is Win32SoftwareRenderer -> {
+                    assertEquals(resizeSteps.last().width, renderer.currentWidth)
+                    assertEquals(resizeSteps.last().height, renderer.currentHeight)
+                }
+                else -> Unit
+            }
+        } finally {
+            window.dispose()
+        }
+    }
+
     @OptIn(InternalCoroutinesApi::class)
     @Test
     fun win32MainImmediateDispatcherImplementsDelayAndRunsOnEventLoop() {
@@ -1439,6 +1517,71 @@ class Win32ProductionPolishTest {
                 SetEnvironmentVariableW("COMPOSE_EXIT_AFTER_FRAMES".wcstr.ptr, previousExit?.wcstr?.ptr)
             }
             resetNativeDesktopRuntimeConfigForTest()
+        }
+    }
+
+    @Test
+    fun win32FrameStatsFormatsSevenPhasesAndResetsAccumulators() {
+        try {
+            Win32FrameStats.phaseAcquireNs = 1_100_000L
+            Win32FrameStats.phaseRecomposeNs = 2_200_000L
+            Win32FrameStats.phaseLayoutNs = 3_300_000L
+            Win32FrameStats.phaseDrawRecNs = 4_400_000L
+            Win32FrameStats.phaseDrawNs = 9_900_000L
+            Win32FrameStats.phaseFlushNs = 5_500_000L
+            Win32FrameStats.phasePresentNs = 6_600_000L
+
+            Win32FrameStats.resetPhases()
+            assertEquals(0L, Win32FrameStats.phaseAcquireNs)
+            assertEquals(0L, Win32FrameStats.phaseRecomposeNs)
+            assertEquals(0L, Win32FrameStats.phaseLayoutNs)
+            assertEquals(0L, Win32FrameStats.phaseDrawRecNs)
+            assertEquals(0L, Win32FrameStats.phaseDrawNs)
+            assertEquals(0L, Win32FrameStats.phaseFlushNs)
+            assertEquals(0L, Win32FrameStats.phasePresentNs)
+
+            val spikeLine = Win32FrameStats.formatFrameSpike(
+                api = "DIRECT3D",
+                reason = "size",
+                width = 1280,
+                height = 720,
+                totalNs = 23_100_000L,
+                acquireNs = 1_100_000L,
+                recomposeNs = 2_200_000L,
+                layoutNs = 3_300_000L,
+                drawRecNs = 4_400_000L,
+                flushNs = 5_500_000L,
+                presentNs = 6_600_000L,
+                gapNs = 16_670_000L,
+            )
+            assertEquals(
+                "[FRAME_SPIKE] api=DIRECT3D reason=size size=1280x720 total=23.10ms " +
+                    "acquire=1.10ms recompose=2.20ms layout=3.30ms drawRec=4.40ms " +
+                    "flush=5.50ms present=6.60ms gap=16.67ms",
+                spikeLine,
+            )
+
+            val summaryLine = Win32FrameStats.formatFrameSummary(
+                api = "DIRECT3D",
+                totals = listOf(10_000_000L, 15_000_000L, 20_000_000L),
+                recomposes = listOf(1_000_000L, 2_000_000L, 3_000_000L),
+                layouts = listOf(1_500_000L, 2_500_000L, 3_500_000L),
+                drawRecs = listOf(2_000_000L, 3_000_000L, 4_000_000L),
+                flushes = listOf(2_500_000L, 3_500_000L, 4_500_000L),
+                presents = listOf(500_000L, 1_000_000L, 1_500_000L),
+                acquireMaxNs = 1_200_000L,
+                inputMaxNs = 2_300_000L,
+                tasksMaxNs = 3_400_000L,
+            )
+            assertEquals(
+                "[FRAME_SUMMARY] api=DIRECT3D frames=3 p50=15.00ms p95=15.00ms max=20.00ms | " +
+                    "recompose(p95=2.00ms,max=3.00ms) layout(p95=2.50ms,max=3.50ms) " +
+                    "drawRec(p95=3.00ms,max=4.00ms) flush(p95=3.50ms,max=4.50ms) " +
+                    "present(p95=1.00ms,max=1.50ms) acquireMax=1.20ms inputMax=2.30ms tasksMax=3.40ms",
+                summaryLine,
+            )
+        } finally {
+            Win32FrameStats.resetPhases()
         }
     }
 }

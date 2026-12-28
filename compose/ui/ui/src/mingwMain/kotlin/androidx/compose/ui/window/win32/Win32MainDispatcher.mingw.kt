@@ -346,11 +346,16 @@ internal class Win32MainDispatcher : MainCoroutineDispatcher(), Delay {
         Win32WindowRegistry.onModalLoopTick = { drainTasks() }
         var nextFrameDeadlineNanos = 0L
         try {
+            val trace = Win32FrameStats.enabled
             memScoped {
                 val msg = alloc<MSG>()
                 val nextMsg = alloc<MSG>()
                 while (shouldContinue()) {
                     // 1. Drain all currently queued Win32 messages (with gated WM_MOUSEMOVE coalescing)
+                    val inputStartNs = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+                    var msgCount = 0
+                    var maxMsgId = 0u
+                    var maxMsgNs = 0L
                     var quitReceived = false
                     while (PeekMessageW(msg.ptr, null, 0u, 0u, PM_REMOVE.toUInt()) != 0) {
                         if (msg.message == WM_QUIT.toUInt()) {
@@ -382,8 +387,18 @@ internal class Win32MainDispatcher : MainCoroutineDispatcher(), Delay {
                                     coalesced++
                                 } else {
                                     // Queue head changed between NOREMOVE and REMOVE: preserve exact order.
+                                    val m0 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+                                    val dispatchedId = msg.message
                                     TranslateMessage(msg.ptr)
                                     DispatchMessageW(msg.ptr)
+                                    if (trace) {
+                                        val elapsed = Win32Clock.monotonicTimeNanos() - m0
+                                        msgCount++
+                                        if (elapsed > maxMsgNs) {
+                                            maxMsgNs = elapsed
+                                            maxMsgId = dispatchedId
+                                        }
+                                    }
                                     if (nextMsg.message == WM_QUIT.toUInt()) {
                                         quitReceived = true
                                         dispatchCurrent = false
@@ -402,14 +417,28 @@ internal class Win32MainDispatcher : MainCoroutineDispatcher(), Delay {
                         }
                         if (quitReceived) break
                         if (dispatchCurrent) {
+                            val m0 = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+                            val dispatchedId = msg.message
                             TranslateMessage(msg.ptr)
                             DispatchMessageW(msg.ptr)
+                            if (trace) {
+                                val elapsed = Win32Clock.monotonicTimeNanos() - m0
+                                msgCount++
+                                if (elapsed > maxMsgNs) {
+                                    maxMsgNs = elapsed
+                                    maxMsgId = dispatchedId
+                                }
+                            }
                         }
                     }
+                    val inputNs = if (trace) Win32Clock.monotonicTimeNanos() - inputStartNs else 0L
                     if (quitReceived) break
 
                     // 2. Drain coroutines and timers
-                    drainTasks()
+                    val t2a = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+                    val tasks1 = drainTasks()
+                    var tasksNs = if (trace) Win32Clock.monotonicTimeNanos() - t2a else 0L
+                    var taskCount = tasks1
                     if (!shouldContinue()) break
 
                     // 3. Render invalidated windows paced by QPC deadline at monitor refresh rate
@@ -435,7 +464,22 @@ internal class Win32MainDispatcher : MainCoroutineDispatcher(), Delay {
                     if (!shouldContinue()) break
 
                     // 4. Drain any tasks spawned during rendering
-                    drainTasks()
+                    val t4a = if (trace) Win32Clock.monotonicTimeNanos() else 0L
+                    val tasks2 = drainTasks()
+                    if (trace) {
+                        val t4b = Win32Clock.monotonicTimeNanos()
+                        tasksNs += (t4b - t4a)
+                        taskCount += tasks2
+                        Win32FrameStats.recordLoopTurn(
+                            inputNs = inputNs,
+                            msgCount = msgCount,
+                            maxMsgId = maxMsgId,
+                            maxMsgNs = maxMsgNs,
+                            tasksNs = tasksNs,
+                            taskCount = taskCount,
+                            nowNanos = t4b,
+                        )
+                    }
                     if (!shouldContinue()) break
 
                     val hasPendingFrames = Win32WindowRegistry.hasPendingFrames()
