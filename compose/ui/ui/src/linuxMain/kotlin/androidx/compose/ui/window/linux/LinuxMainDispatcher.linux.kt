@@ -26,6 +26,7 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.ULongVar
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
@@ -189,7 +190,7 @@ internal class LinuxMainDispatcher : MainCoroutineDispatcher(), Delay {
     private fun ensureEpollInitialized() {
         if (epollFd >= 0) return
         epollFd = epoll_create1(EPOLL_CLOEXEC)
-        eventFd = eventfd(0, EFD_NONBLOCK or EFD_CLOEXEC)
+        eventFd = eventfd(0.convert(), EFD_NONBLOCK or EFD_CLOEXEC)
         timerFd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK or TFD_CLOEXEC)
         if (epollFd >= 0) {
             if (eventFd >= 0) addFdToEpoll(eventFd)

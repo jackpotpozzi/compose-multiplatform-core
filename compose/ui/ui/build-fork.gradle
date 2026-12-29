@@ -72,6 +72,8 @@ androidXMultiplatform {
 
     sourceSets {
         def composeVersion = project.redirectVersions.get('androidx.compose')
+        def lifecycleVersion = project.redirectVersions.get('androidx.lifecycle')
+        def navigationEventVersion = project.redirectVersions.get('androidx.navigationevent')
         commonMain.dependencies {
             implementation(libs.kotlinCoroutinesCore)
             api("androidx.annotation:annotation:1.9.1")
@@ -87,8 +89,8 @@ androidXMultiplatform {
             api(project(":compose:ui:ui-unit"))
             api(project(":compose:ui:ui-util"))
 
-            api("org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose:2.9.6")
-            api("androidx.savedstate:savedstate-compose:1.4.0")
+            api("androidx.lifecycle:lifecycle-runtime-compose:$lifecycleVersion")
+            api("androidx.savedstate:savedstate-compose:1.5.0")
         }
 
         commonTest.dependencies {
@@ -100,8 +102,6 @@ androidXMultiplatform {
         jvmAndAndroidMain.dependencies {
         }
 
-        def lifecycleVersion = project.redirectVersions.get('androidx.lifecycle')
-        def navigationEventVersion = project.redirectVersions.get('androidx.navigationevent')
         // TODO: Align naming: nonAndroidMain
         skikoMain {
             dependsOn(commonMain)
@@ -156,8 +156,8 @@ androidXMultiplatform {
                 implementation("org.jetbrains.compose.annotation-internal:annotation:1.10.0")
                 implementation("org.jetbrains.compose.collection-internal:collection:1.10.0")
                 implementation(project(":compose:ui:ui-backhandler"))
-                implementation("org.jetbrains.androidx.lifecycle:lifecycle-viewmodel:2.9.6")
-                implementation("org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-savedstate:2.9.6")
+                implementation("androidx.lifecycle:lifecycle-viewmodel:$lifecycleVersion")
+                implementation("androidx.lifecycle:lifecycle-viewmodel-savedstate:$lifecycleVersion")
             }
         }
 

@@ -58,10 +58,10 @@ androidXMultiplatform {
                 api(project(":lifecycle:lifecycle-viewmodel"))
                 api(project(":lifecycle:lifecycle-viewmodel-compose"))
                 api(project(":lifecycle:lifecycle-viewmodel-savedstate"))
-                api("org.jetbrains.compose.runtime:runtime:1.10.2")
-                api("org.jetbrains.compose.runtime:runtime-saveable:1.10.2")
-                api("org.jetbrains.androidx.savedstate:savedstate:1.4.0")
-                api("org.jetbrains.androidx.savedstate:savedstate-compose:1.4.0")
+                api(project(":compose:runtime:runtime"))
+                api(project(":compose:runtime:runtime-saveable"))
+                api(project(":savedstate:savedstate"))
+                api(project(":savedstate:savedstate-compose"))
             }
         }
     }

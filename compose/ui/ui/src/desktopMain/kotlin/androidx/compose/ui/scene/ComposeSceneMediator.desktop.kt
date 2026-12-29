@@ -606,7 +606,7 @@ internal class ComposeSceneMediator(
         }
     }
 
-    private fun onKeyEvent(event: KeyEvent) = catchExceptions {
+    private fun onKeyEvent(event: KeyEvent): Unit = catchExceptions {
         // AWT can send events after the window is disposed
         if (isDisposed) {
             return
@@ -720,13 +720,13 @@ internal class ComposeSceneMediator(
         sceneRenderingScope.onSceneInvalidation()
     }
 
-    fun onComponentPositionChanged() = catchExceptions {
+    fun onComponentPositionChanged(): Unit = catchExceptions {
         if (!container.isDisplayable) return
 
         offsetInWindow = windowContext.locationInWindow(container)
     }
 
-    fun onContainerSizeChanged() = catchExceptions {
+    fun onContainerSizeChanged(): Unit = catchExceptions {
         if (!container.isDisplayable) return
 
         val size = sceneBoundsInPx?.size ?: container.sizeInPx

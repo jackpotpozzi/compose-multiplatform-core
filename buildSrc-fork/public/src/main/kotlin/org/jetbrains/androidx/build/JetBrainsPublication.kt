@@ -89,30 +89,30 @@ object JetBrainsPublication {
             ComposeComponent(":compose:material3:material3"),
             ComposeComponent(
                 ":compose:material3:material3-window-size-class",
-                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT
             ),
             ComposeComponent(
                 ":compose:material3:material3-adaptive-navigation-suite",
-                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT
             ),
             ComposeComponent(":compose:material3:material3-ripple"),
         ),
         "COMPOSE_MATERIAL3_ADAPTIVE" to listOf(
             ComposeComponent(
                 ":compose:material3:adaptive:adaptive",
-                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT
             ),
             ComposeComponent(
                 ":compose:material3:adaptive:adaptive-layout",
-                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT
             ),
             ComposeComponent(
                 ":compose:material3:adaptive:adaptive-navigation",
-                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT
             ),
             ComposeComponent(
                 ":compose:material3:adaptive:adaptive-navigation3",
-                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT
             ),
         ),
         "NAVIGATION" to listOf(
@@ -126,8 +126,24 @@ object JetBrainsPublication {
         "NAVIGATION_3" to listOf(
             ComposeComponent(
                 ":navigation3:navigation3-ui",
-                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT - ComposePlatforms.LINUX_NATIVE - ComposePlatforms.WINDOWS_NATIVE
+                supportedPlatforms = ComposePlatforms.SKIKO_SUPPORT
             ),
+        ),
+        "LIFECYCLE" to listOf(
+            ComposeComponent(":lifecycle:lifecycle-common", supportedPlatforms = ComposePlatforms.ALL - ComposePlatforms.ANDROID),
+            ComposeComponent(":lifecycle:lifecycle-runtime", supportedPlatforms = ComposePlatforms.ALL),
+            ComposeComponent(":lifecycle:lifecycle-runtime-compose", supportedPlatforms = ComposePlatforms.ALL),
+            ComposeComponent(":lifecycle:lifecycle-viewmodel", supportedPlatforms = ComposePlatforms.ALL),
+            ComposeComponent(":lifecycle:lifecycle-viewmodel-compose", supportedPlatforms = ComposePlatforms.ALL),
+            ComposeComponent(":lifecycle:lifecycle-viewmodel-savedstate", supportedPlatforms = ComposePlatforms.ALL),
+            ComposeComponent(":lifecycle:lifecycle-viewmodel-navigation3", supportedPlatforms = ComposePlatforms.ALL),
+        ),
+        "SAVEDSTATE" to listOf(
+            ComposeComponent(":savedstate:savedstate", supportedPlatforms = ComposePlatforms.ALL),
+            ComposeComponent(":savedstate:savedstate-compose", supportedPlatforms = ComposePlatforms.ALL),
+        ),
+        "NAVIGATIONEVENT" to listOf(
+            ComposeComponent(":navigationevent:navigationevent-compose", supportedPlatforms = ComposePlatforms.ALL),
         ),
     )
 
@@ -204,7 +220,20 @@ class JetBrainsVersions(val libraryToVersion: Map<String, String>) : Serializabl
     }
 
     fun versionOf(libraryName: String?): String {
-        return libraryName?.let(libraryToVersion::get) ?: "9999.0.0-SNAPSHOT"
+        return libraryName?.let { libraryToVersion[it] ?: DEFAULT_VERSIONS[it] } ?: "9999.0.0-SNAPSHOT"
+    }
+
+    companion object {
+        private val DEFAULT_VERSIONS = mapOf(
+            "COMPOSE" to "1.13.0-native2",
+            "COMPOSE_MATERIAL3" to "1.13.0-native2",
+            "COMPOSE_MATERIAL3_ADAPTIVE" to "1.4.0-native1",
+            "NAVIGATION" to "2.10.0-native1",
+            "NAVIGATION_3" to "1.2.0-native1",
+            "LIFECYCLE" to "2.11.0-native1",
+            "SAVEDSTATE" to "1.5.0-native1",
+            "NAVIGATIONEVENT" to "1.1.1-native1",
+        )
     }
 }
 
