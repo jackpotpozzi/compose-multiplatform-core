@@ -168,6 +168,6 @@ tasks.withType(KotlinCompile).configureEach { task ->
     }
 }
 
-tasks.findByName("desktopTest").configure {
+tasks.findByName("desktopTest")?.configure {
     systemProperties["GOLDEN_PATH"] = project.rootDir.absolutePath + "/golden"
 }

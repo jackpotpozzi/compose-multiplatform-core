@@ -362,27 +362,29 @@ tasks.register("updateTranslationsIos", UpdateTranslationsTask.class) {
     ]
 }
 
-tasks.findByName("desktopTest").configure {
-    systemProperties["GOLDEN_PATH"] = project.rootDir.absolutePath + "/golden"
-}
-
-tasks.register("desktopHeadlessTest", Test) {
-    group = "verification"
-    description = "Headless desktop tests"
-    testClassesDirs = sourceSets.desktopTest.output.classesDirs
-    classpath = sourceSets.desktopTest.runtimeClasspath
-
-    useJUnit {
-        includeCategories("androidx.compose.ui.HeadlessTest")
+if (tasks.findByName("desktopTest") != null) {
+    tasks.findByName("desktopTest").configure {
+        systemProperties["GOLDEN_PATH"] = project.rootDir.absolutePath + "/golden"
     }
-    systemProperty("java.awt.headless", "true")
-}
 
-tasks.desktopTest {
-    useJUnit {
-        excludeCategories("androidx.compose.ui.HeadlessTest")
+    tasks.register("desktopHeadlessTest", Test) {
+        group = "verification"
+        description = "Headless desktop tests"
+        testClassesDirs = sourceSets.desktopTest.output.classesDirs
+        classpath = sourceSets.desktopTest.runtimeClasspath
+
+        useJUnit {
+            includeCategories("androidx.compose.ui.HeadlessTest")
+        }
+        systemProperty("java.awt.headless", "true")
     }
-    jvmArgs("--add-opens=java.desktop/javax.swing=ALL-UNNAMED")
+
+    tasks.desktopTest {
+        useJUnit {
+            excludeCategories("androidx.compose.ui.HeadlessTest")
+        }
+        jvmArgs("--add-opens=java.desktop/javax.swing=ALL-UNNAMED")
+    }
 }
 
 // Regenerates NotoFontFallbackData.web.kt from the latest Google Fonts data.

@@ -39,6 +39,7 @@ import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.testing.Test
 import org.gradle.kotlin.dsl.the
 import org.gradle.kotlin.dsl.withType
+import org.jetbrains.androidx.build.JetBrainsPublication
 import org.jetbrains.androidx.build.configureForkWebTarget
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
@@ -238,7 +239,10 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
                             supportedPlatforms.joinToString(", ") { it.id }
                     )
                 }
-                if (targetPlatforms.none { it == value }) {
+                val platformId = PlatformIdentifier.fromId(value)
+                if ((platformId == null || project.isPlatformEnabled(platformId)) &&
+                    targetPlatforms.none { it == value }
+                ) {
                     throw GradleException(
                         "Platform $value is not available in this build " +
                             "environment. Available platforms are: " +
@@ -549,7 +553,9 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
         block: Action<KotlinMultiplatformAndroidLibraryTarget>? = null
     ): KotlinMultiplatformAndroidLibraryTarget? = potentiallyRedirecting("android") {
         supportedPlatforms.add(PlatformIdentifier.ANDROID)
-        if (project.enableJvm()) {
+        if (project.enableJvm() &&
+            (!JetBrainsPublication.isJetBrainsProjectWithAndroidTarget(project) || project.enableAndroid())
+        ) {
             agpKmpExtension.also { block?.execute(it) }
         } else {
             null
@@ -588,7 +594,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun macosArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTargetWithHostTests? =
         potentiallyRedirecting("macosArm64") {
             supportedPlatforms.add(PlatformIdentifier.MAC_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableMacosArm64()) {
                 kotlinExtension.macosArm64 { block?.execute(this) }
             } else {
                 null
@@ -605,7 +611,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun iosArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("iosArm64") {
             supportedPlatforms.add(PlatformIdentifier.IOS_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableIosArm64()) {
                 kotlinExtension.iosArm64 { block?.execute(this) }
             } else {
                 null
@@ -616,7 +622,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun iosSimulatorArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("iosSimulatorArm64") {
             supportedPlatforms.add(PlatformIdentifier.IOS_SIMULATOR_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableIosSimulatorArm64()) {
                 kotlinExtension.iosSimulatorArm64 { block?.execute(this) }
             } else {
                 null
@@ -647,7 +653,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun watchosArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("watchosArm64") {
             supportedPlatforms.add(PlatformIdentifier.WATCHOS_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableWatchosArm64()) {
                 kotlinExtension.watchosArm64 { block?.execute(this) }
             } else {
                 null
@@ -658,7 +664,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun watchosDeviceArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("watchosDeviceArm64") {
             supportedPlatforms.add(PlatformIdentifier.WATCHOS_DEVICE_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableWatchosDeviceArm64()) {
                 kotlinExtension.watchosDeviceArm64 { block?.execute(this) }
             } else {
                 null
@@ -669,7 +675,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun watchosSimulatorArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("watchosSimulatorArm64") {
             supportedPlatforms.add(PlatformIdentifier.WATCHOS_SIMULATOR_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableWatchosSimulatorArm64()) {
                 kotlinExtension.watchosSimulatorArm64 { block?.execute(this) }
             } else {
                 null
@@ -686,7 +692,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun tvosArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("tvosArm64") {
             supportedPlatforms.add(PlatformIdentifier.TVOS_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableTvosArm64()) {
                 kotlinExtension.tvosArm64 { block?.execute(this) }
             } else {
                 null
@@ -697,7 +703,7 @@ abstract class AndroidXMultiplatformExtension(val project: Project) {
     fun tvosSimulatorArm64(block: Action<KotlinNativeTarget>? = null): KotlinNativeTarget? =
         potentiallyRedirecting("tvosSimulatorArm64") {
             supportedPlatforms.add(PlatformIdentifier.TVOS_SIMULATOR_ARM_64)
-            if (project.enableMac()) {
+            if (project.enableTvosSimulatorArm64()) {
                 kotlinExtension.tvosSimulatorArm64 { block?.execute(this) }
             } else {
                 null

@@ -4,13 +4,20 @@
  */
 package org.jetbrains.androidx.build
 
+import androidx.build.enableAndroid
 import androidx.build.enableDesktop
+import androidx.build.enableIosArm64
+import androidx.build.enableIosSimulatorArm64
 import androidx.build.enableJs
 import androidx.build.enableJvm
 import androidx.build.enableLinuxArm64
 import androidx.build.enableLinuxX64
-import androidx.build.enableMac
+import androidx.build.enableMacosArm64
+import androidx.build.enableTvosArm64
+import androidx.build.enableTvosSimulatorArm64
 import androidx.build.enableWasmJs
+import androidx.build.enableWatchosArm64
+import androidx.build.enableWatchosSimulatorArm64
 import androidx.build.enableWindows
 import org.gradle.api.DefaultTask
 import org.gradle.api.Project
@@ -106,17 +113,17 @@ open class ComposePublishingTask : DefaultTask() {
     private fun Project.isComposePlatformEnabled(platform: ComposePlatforms): Boolean = when (platform) {
         ComposePlatforms.KotlinMultiplatform -> true
         ComposePlatforms.Desktop -> enableDesktop()
-        ComposePlatforms.Android -> enableJvm()
+        ComposePlatforms.Android -> enableAndroid()
         ComposePlatforms.Js -> enableJs()
         ComposePlatforms.WasmJs -> enableWasmJs()
-        ComposePlatforms.MacosArm64,
-        ComposePlatforms.IosArm64,
-        ComposePlatforms.IosSimulatorArm64,
-        ComposePlatforms.TvosArm64,
-        ComposePlatforms.TvosSimulatorArm64,
-        ComposePlatforms.WatchosArm64,
-        ComposePlatforms.WatchosArm32,
-        ComposePlatforms.WatchosSimulatorArm64 -> enableMac()
+        ComposePlatforms.MacosArm64 -> enableMacosArm64()
+        ComposePlatforms.IosArm64 -> enableIosArm64()
+        ComposePlatforms.IosSimulatorArm64 -> enableIosSimulatorArm64()
+        ComposePlatforms.TvosArm64 -> enableTvosArm64()
+        ComposePlatforms.TvosSimulatorArm64 -> enableTvosSimulatorArm64()
+        ComposePlatforms.WatchosArm64 -> enableWatchosArm64()
+        ComposePlatforms.WatchosArm32 -> false
+        ComposePlatforms.WatchosSimulatorArm64 -> enableWatchosSimulatorArm64()
         ComposePlatforms.LinuxX64 -> enableLinuxX64()
         ComposePlatforms.LinuxArm64 -> enableLinuxArm64()
         ComposePlatforms.MingwX64 -> enableWindows()

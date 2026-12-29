@@ -19,7 +19,10 @@ package org.jetbrains.androidx.build
 import androidx.build.AndroidXMultiplatformExtension
 import androidx.build.PlatformIdentifier
 import androidx.build.configurePinnedKotlinLibraries
+import androidx.build.enableIosArm64
+import androidx.build.enableIosSimulatorArm64
 import androidx.build.enableMac
+import androidx.build.enableMacosArm64
 import androidx.build.getVersionByName
 import androidx.build.multiplatformExtension
 import org.gradle.api.Action
@@ -173,9 +176,9 @@ fun configureDarwinFlags(project: Project) {
         }
     }
     project.multiplatformExtension!!.run {
-        macosArm64 { configureFreeCompilerArgs() }
-        iosArm64 { configureFreeCompilerArgs() }
-        iosSimulatorArm64 { configureFreeCompilerArgs() }
+        if (project.enableMacosArm64()) macosArm64 { configureFreeCompilerArgs() }
+        if (project.enableIosArm64()) iosArm64 { configureFreeCompilerArgs() }
+        if (project.enableIosSimulatorArm64()) iosSimulatorArm64 { configureFreeCompilerArgs() }
     }
 }
 
@@ -183,7 +186,7 @@ fun configureDarwinFlags(project: Project) {
  * Configure instrumented tests to run on an actual iOS simulator.
  */
 fun addIosInstrumentedTestSourceset(project: Project) {
-    if (!project.enableMac()) return
+    if (!project.enableIosSimulatorArm64()) return
     project.multiplatformExtension!!.run {
         val iosInstrumentedTest = sourceSets.create("iosInstrumentedTest")
         iosInstrumentedTest.kotlin.srcDir("src/uikitInstrumentedTest/kotlin")
